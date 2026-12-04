@@ -18,6 +18,10 @@ desktop/out/
 /var/
 /config.json
 /secrets.json
+/rules/
+/knowledge/
+/style/
+/prompts/style/
 /codex/
 /worktrees/
 /mirror/
