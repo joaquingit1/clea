@@ -12,7 +12,7 @@
     "install-app": "npm run pack && rm -rf ~/Applications/Clea.app ~/Applications/Autopilot.app && cp -R out/Clea-darwin-arm64/Clea.app ~/Applications/"
   },
   "devDependencies": {
-    "@electron/packager": "^20.3.0",
-    "electron": "^44.9.1"
+    "@electron/packager": "^20.3.1",
+    "electron": "^45.5.0"
   }
 }
