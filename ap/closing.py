@@ -77,6 +77,10 @@ def sweep() -> int:
         states = [_live(p["repo"], p["pr"]) for p in parts]
         if not all(ok for ok, _ in states):
             continue
+        if it["data"].get("ops_result") == "repair":
+            from . import ops_work
+            ops_work.check_application(it, parts)
+            continue
         threads, tickets = _sources(it)
         if not threads and not tickets:
             db.update_item(it["id"], data={"closing": {"state": "nothing_to_close", "at": now()}})

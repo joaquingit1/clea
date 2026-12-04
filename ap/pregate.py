@@ -23,6 +23,7 @@ import json
 import re
 import time
 
+from . import ops_work
 from . import cases, cover, db, gh, site, slack, worktree
 from .core import CFG, item_dir, log, now, run
 
@@ -355,6 +356,7 @@ def run_gate(it: dict) -> bool:
               f"{tasks._later_messages(it)}\n\n"
               f"EVIDENCE GATHERED (verbatim, read-only lookups):\n{json.dumps(ev, ensure_ascii=False, default=str)[:12000]}\n\n"
               f"OPEN PRs JUDGED AGAINST THIS PROBLEM: {json.dumps(related, ensure_ascii=False)[:4000]}")
+    prompt += ops_work.build_brief(it)
     model = None
     try:
         with claude.pool_ctx("delivery"):
@@ -376,6 +378,8 @@ def run_gate(it: dict) -> bool:
             g.update(verdict="build", advisory_verdict="link", link=None,
                      overridden=site.t("link with no proof that the PR fixes this case (no ticket, thread or diff): building it",
                                        "link sin prueba de que el PR arregla este caso (ni ticket, ni hilo, ni el diff): se construye"))
+    if d.get("ops_result") == "repair" and not g.get("proof"):
+        g.update(advisory_verdict=g["verdict"], verdict="build", reason="Verified operational correction needs a tested repair")
     if ev.get("errors"):
         g["unchecked"] = ev["errors"]
     (folder / "gate.json").write_text(json.dumps(g, ensure_ascii=False, indent=1, default=str))

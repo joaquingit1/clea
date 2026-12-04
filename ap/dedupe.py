@@ -232,7 +232,10 @@ def _verified_by_case(parent: dict | None, case: dict) -> None:
             "behavior expected or promise a separate fix.")
     dossier = dict(case["data"].get("dossier") or {}) or {
         "problem": case["title"], "root_cause_status": "unknown", "recommendation": "ask", "questions": [],
-        "evidence": "That case is still being investigated: the reply acknowledges and says it is being looked at, it states no cause."}
+        "evidence": "This case has no verified finding yet. Hold a progress-only reply until there is a concrete result."}
     dossier["same_case"] = same
+    from . import ops_work
+    proven = (bool(case["data"].get("ops_checks")) if ops_work.needed(dossier)
+              else dossier.get("root_cause_status") == "proven")
     db.update_item(parent["id"], status="reply_draft", attempts=0, next_run_at=0, note=site.t(f"redraft: case #{case['id']} verifies it", f"redraft: lo verifica el caso #{case['id']}"),
-                   data={"dossier": dossier, "verified": True, "verified_at": now(), "child": None})
+                   data={"dossier": dossier, "verified": proven, "verified_at": now() if proven else None, "child": None, "verification_case": case["id"]})

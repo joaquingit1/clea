@@ -1178,7 +1178,7 @@ def orchestrator(prompt: str, *, cwd: str, schema: dict, session: str | None = N
 
 
 def telemetry(prompt: str, *, cwd: str, schema: dict, item_id: int | None = None, urgent: bool = False,
-              model: str = "opus") -> dict:
+              model: str = "opus", operational_scopes: list[str] | None = None) -> dict:
     """Exception to 'Muse analyzes': Datadog/Sentry deep-dives run on Opus directly with the org's
     MCP connectors, because exact numbers and judgment matter. Read-only tools
     only; the transcript must show real MCP calls or the result is rejected."""
@@ -1198,4 +1198,7 @@ def telemetry(prompt: str, *, cwd: str, schema: dict, item_id: int | None = None
     so = out.get("structured_output")
     if so is None:
         raise ClaudeError("telemetry: no structured_output")
+    if operational_scopes is not None:
+        from .ops_work import successful_reads
+        so["_data_reads"] = successful_reads(out.get("session_id", ""), so.get("observations") or [], so.get("checks") or [], operational_scopes)
     return so

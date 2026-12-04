@@ -1464,3 +1464,66 @@ def author_body_review_pending_approval(s: Sim, ok: Checks):
         pass  # The console may reject a stale action before it reaches the executor.
     ok(not any(o["kind"].startswith("gh_review") for o in s.world.outbox), "the stale approval never posts to GitHub")
     ok(s.case(it["id"])["status"] != "done", "the skipped review is not counted as completed")
+
+
+@scenario("work", "An outstanding operational repair is owned by one case before anyone can approve a Slack proposal")
+def operational_proposal_owns_work(s: Sim, ok: Checks):
+    from ap import approvals, tasks
+    from unittest.mock import patch
+    import json
+    import time
+
+    stamp = str(time.time())
+    ds = {"problem_kind": "ops", "in_fence": True, "recommendation": "propose", "root_cause_status": "probable",
+          "problem": "Two subscriptions still point at the old plan.", "repos": ["web"],
+          "questions": ["Does a duplicate subscription exist?"], "reason": "Verify the rows and prepare the repair."}
+    owner = db.create_item("TASK", "awaiting_approval", "Correct subscription mapping", "demand:billing-44",
+                           data={"ts": stamp, "dossier": ds, "also_sources": [{"channel": OPS_CH, "ts": stamp}]})
+    root = f"slack:{OPS_CH}:{stamp}"
+    reply = db.create_item("REPLY", "awaiting_approval", "Status of correction", root,
+                           data={"channel": OPS_CH, "ts": stamp, "thread_ts": stamp,
+                                 "dossier": {**ds, "same_case": f"The same problem is already case #{owner} (TASK, propose)"},
+                                 "verified": True, "after_approval": "done"})
+    def ask(i):
+        return db.add_artifact(i, "approval", "", json.dumps({"kind": "slack_send", "revise_status": "propose",
+                               "payload": {"channel": OPS_CH, "text": "Someone should check. We are working on it."}}))
+    draft, duplicate = ask(owner), ask(reply)
+    with patch.object(approvals, "execute") as send:
+        try:
+            s.decide(draft, "approve")
+        except (ValueError, RuntimeError):
+            pass
+        ok(not send.called, "approving the unverified proposal cannot send a placeholder")
+    approvals.poll()
+    ok(db.item(owner)["status"] == "telemetry" and db.item(reply)["status"] == "dropped", "one case owns the reads and repair")
+    ok(all(db.q1("SELECT outcome FROM artifacts WHERE id=?", aid)["outcome"] == "superseded" for aid in (draft, duplicate)),
+       "both stale drafts retired")
+    with patch("ap.claude.telemetry", return_value={"outcome": "repair", "finding": "One stale mapping", "checks": ["tenant-scoped duplicate count = 0"],
+               "repair": "UPDATE subscriptions SET plan_id = :new WHERE tenant_id = :tenant AND plan_id = :old;",
+               "remaining": "", "_data_reads": ["warehouse__execute_sql"]}):
+        tasks.telemetry(db.item(owner))
+    ok(db.item(owner)["status"] == "plan" and (tasks.item_dir(owner) / "repair-candidate.sql").is_file(),
+       "a verified repair has a real candidate on disk and enters the implementation and test pipeline")
+    from ap import closing, ops_work
+    link = {"repo": "web", "pr": 27, "pr_url": "https://example.test/web/pull/27"}
+    db.update_item(owner, status="announce", data={"parts": [link]})
+    tasks.announce(db.item(owner))
+    ok(db.item(owner)["status"] == "awaiting_human", "delivering the script leaves application pending")
+    with patch.object(closing, "_live", return_value=(True, "merged")), patch.object(closing, "_ask_thread_message") as notify:
+        closing.sweep()
+        ok(not notify.called and db.item(owner)["status"] == "telemetry", "a merged script triggers a scoped readback before closing")
+    checks = ["the affected record still needs the change"]
+    observation = {"outcome": "repair", "finding": checks[0], "checks": checks, "remaining": "", "_data_reads": ["warehouse__execute_sql"]}
+    with patch("ap.claude.telemetry", return_value=observation):
+        tasks.telemetry(db.item(owner))
+    ok(db.item(owner)["status"] == "awaiting_human", "an unapplied repair stays open after the readback")
+    ops_work.check_application(db.item(owner), [link])
+    ok(db.item(owner)["status"] == "awaiting_human", "polling the same merge again consumes no model call")
+    db.update_item(owner, data={"updates": [{"ts": str(float(stamp) + 1), "text": "The approved command was applied"}]})
+    ops_work.check_application(db.item(owner), [link])
+    checks = ["the corrected record has the expected plan"]
+    with patch("ap.claude.telemetry", return_value={"outcome": "already_correct", "finding": checks[0], "checks": checks,
+                                                    "remaining": "", "_data_reads": ["warehouse__execute_sql"]}):
+        tasks.telemetry(db.item(owner))
+    ok(db.item(owner)["status"] == "done" and db.item(owner)["data"]["ops_result"] == "applied",
+       "a later application report and confirmed live postcondition complete the repair")

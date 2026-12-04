@@ -544,9 +544,9 @@ class Script:
         if role == "reply":
             ask = bool(QUESTION.search(self._asked(prompt)))
             return {**self.fake(schema), "needs_reply": ask, "why": "they ask him something" if ask else "nothing is asked of him",
-                    "draft": f"Sure, on it. I will confirm by end of day. (draft {n})" if ask else "", "needs_facts": False, "checks": [],
+                    "draft": f"The team dashboard has the current checkout status. (draft {n})" if ask else "", "needs_facts": False, "checks": [],
                     "prod_problem": False, "someone_else_owns": False, "target": "thread", "report": f"Someone asks for an answer. (report {n})",
-                    "ops_request": False, "school": "", "open_problem": "", "precedent_terms": [], "board_line": "Reply to a teammate"}
+                    "progress_only": False, "operational_work": "none", "ops_request": False, "school": "", "open_problem": "", "precedent_terms": [], "board_line": "Reply to a teammate"}
         if role == "followup":
             ask = bool(QUESTION.search(self._asked(prompt)))
             return {"needs_him": ask, "why": "a new question" if ask else "only thanks or chatter"}
