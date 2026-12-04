@@ -57,7 +57,8 @@ def test_light_fixes_can_be_turned_off(monkeypatch):
 def test_comment_triage_is_mid_tier_and_judgement_stays_on_opus():
     assert muse._claude_route("comments")[0] == "sonnet"
     assert muse._claude_route("ci-diagnose")[0] == "sonnet"
-    for lane in ("investigate", "plan", "reply", "draft-comments", "review-correctness"):
+    assert muse._claude_route("review-correctness")[0] == "sonnet"  # candidate discovery; final evidence verification is separate
+    for lane in ("investigate", "plan", "reply", "draft-comments"):
         assert muse._claude_route(lane)[0] == "opus", lane
 
 

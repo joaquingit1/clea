@@ -9,6 +9,8 @@ code is dropped here for free). What survives is verified by a stronger model be
 goes through the normal pipeline, where reproduce must show a failing test before any build."""
 from __future__ import annotations
 
+import hashlib
+from functools import lru_cache
 import json
 import re
 import threading
@@ -16,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import claude, db, muse, site
+from . import claude, db, freshness, muse, site
 from .core import CFG, log, now, run
 from .worktree import mirror_path
 
@@ -137,20 +139,46 @@ def lenses_for(path: str) -> list[str]:
     return list(LENSES["py" if path.endswith(".py") else "ts"])
 
 
+@lru_cache(maxsize=12)
+def _recent_tree(root: str, head: str, cutoff: int):
+    # A first-parent merge changes the default branch on its landing date.
+    history = run(["git", "-C", root, "log", "--first-parent", "--diff-merges=first-parent",
+                   f"--since=@{cutoff}", "--format=%x00%ct %H", "--name-only", head], check=True, timeout=120)
+    dates, changes = {}, []
+    for commit in history.stdout.split("\0")[1:]:
+        header, *paths = commit.splitlines()
+        stamp, sha = header.split()
+        changes.append((int(stamp), sha, paths))
+        for path in filter(None, paths):
+            dates.setdefault(path, int(stamp))
+    tree = run(["git", "-C", root, "ls-tree", "-r", head], check=True, timeout=120).stdout
+    return tree, dates, changes
+
+
+def _scan_snapshot(repo):
+    root = str(mirror_path(repo))
+    head = run(["git", "-C", root, "rev-parse", "HEAD"], check=True, timeout=30).stdout.strip()
+    return _recent_tree(root, head, (now() // 3600) * 3600 - freshness.WEEK)
+
+
+def source_date(repo, path):
+    return _scan_snapshot(repo)[1].get(path, 1)
+
+
 def fence_files(repo: str) -> dict[str, str]:
     """path -> blob sha of every fence source file at the mirror's HEAD (origin/<default>)."""
-    out = run(["git", "-C", str(mirror_path(repo)), "ls-tree", "-r", "HEAD"], timeout=120).stdout
+    out, dates, _ = _scan_snapshot(repo)
     files = {}
     for line in out.splitlines():
         meta, path = line.split("\t", 1)
         if not path.endswith(EXT) or SKIP.search(path):
             continue
-        if fenced(repo, path):
+        if fenced(repo, path) and freshness.recent(dates.get(path)):
             files[path] = meta.split()[2]
     return files
 
 
-def unreviewed_prs(days: int = 30) -> dict[tuple[str, str], list[dict]]:
+def unreviewed_prs(days: int = 7) -> dict[tuple[str, str], list[dict]]:
     """(repo, path) -> merged PRs of the last `days` that touched that fence file with no human approval (CodeRabbit's
     alone satisfies the rulesets). the user, 10-23: those are the likeliest places for bugs. On 10-23: 36 such schools
     PRs (125 fence files, 9,380 added lines) and 8 cometa ones in 30 days. Cached an hour; windows of 10 days because
@@ -253,7 +281,7 @@ _ds_lock = threading.Lock()
 
 def _deepseek(root: Path, prompt: str) -> list[dict] | None:
     """None when the lane is down (rate limit, expired key, timeout): the pass goes on without it."""
-    if time.time() < _ds_down["until"]:
+    if not site.feature("free_models") or time.time() < _ds_down["until"]:
         return None
     try:
         out = muse.call("ap-patrol", prompt, cwd=str(root), schema=SCHEMA, lane="scan-ds", model=DS_MODEL,
@@ -268,8 +296,26 @@ def _deepseek(root: Path, prompt: str) -> list[dict] | None:
         return None
 
 
+def _read_part(key, blob, part, routes, root, prompt, model):
+    saved = db.kv_get(key) or {}
+    if saved.get("blob") == blob and part in saved["parts"]:
+        lane, findings = saved["parts"][part]
+        return lane, findings
+    for lane in routes:
+        result = _deepseek(root, prompt) if lane == "deepseek" else _haiku(root, prompt, model)
+        if result is None:
+            continue
+        with db.tx():
+            saved = db.kv_get(key) or {}
+            parts = saved.get("parts", {}) if saved.get("blob") == blob else {}
+            parts[part] = [lane, result]
+            db.kv_set(key, {"blob": blob, "parts": parts})
+        return lane, result
+    return None, None
+
+
 def scan_file(repo: str, path: str, lanes=("haiku", "deepseek"), root: Path | None = None, model: str = "haiku5",
-              lensed: bool = True, unreviewed: dict | None = None) -> dict:
+              lensed: bool = True, unreviewed: dict | None = None, diff_only: bool = False, checkpoint=None) -> dict:
     """root: a checkout to read instead of the mirror (the recall benchmark scans the file as it was before a fix)."""
     root = root or mirror_path(repo)
     text = (root / path).read_text(errors="replace")
@@ -277,32 +323,48 @@ def scan_file(repo: str, path: str, lanes=("haiku", "deepseek"), root: Path | No
     found, ran, dropped = [], set(), 0
     jobs = [(a, b, lens) for a, b in wins for lens in (lenses_for(path) if lensed else [None])]
     diff = pr_diff_for(repo, path, unreviewed.get((repo, path), [])) if unreviewed and root == mirror_path(repo) else ""
+    if diff_only:
+        jobs = []
     if diff:
         jobs += [(a, b, "diff") for a, b in wins]
+    completed = set()
     with ThreadPoolExecutor(4) as ex:
         futs = []
         for a, b, lens in jobs:
             prompt = _prompt(repo, path, text, a, b, len(wins) == 1, lens, diff)
+            if checkpoint:
+                free_first = lens in ("state", "integrity")
+                routes = tuple(l for l in (("deepseek", "haiku") if free_first else ("haiku",)) if l in lanes) or lanes
+                part = hashlib.sha256((model + prompt).encode()).hexdigest()
+                futs.append(((a, b, lens), None, ex.submit(_read_part, f"scan_parts:{repo}:{path}", checkpoint,
+                                                           part, routes, root, prompt, model)))
+                continue
             if "haiku" in lanes:
-                futs.append(("haiku", ex.submit(_haiku, root, prompt, model)))
+                futs.append(((a, b, lens), "haiku", ex.submit(_haiku, root, prompt, model)))
             if "deepseek" in lanes:
-                futs.append(("deepseek", ex.submit(_deepseek, root, prompt)))
-        for lane, fu in futs:
+                futs.append(((a, b, lens), "deepseek", ex.submit(_deepseek, root, prompt)))
+        for job, lane, fu in futs:
             try:
                 res = fu.result()
+                if lane is None:
+                    lane, res = res
+            except claude.BudgetExhausted:
+                raise  # a partial scan must stay due, even if another lens finished
             except Exception as e:
                 log("scan: lane failed", lane=lane, path=path, err=str(e)[:200])
                 continue
             if res is None:
                 continue
             ran.add(lane)
+            completed.add(job)
             for f in res:
                 g = anchor(text, f)
                 if g is None:
                     dropped += 1
                     continue
                 found.append({**g, "lane": lane, "repo": repo, "file": path})
-    return {"findings": merge(found), "lanes": sorted(ran), "unanchored": dropped}
+    return {"findings": merge(found), "lanes": sorted(ran), "unanchored": dropped,
+            "complete": bool(jobs) and len(completed) == len(jobs), "read_diff": bool(diff)}
 
 
 def merge(found: list[dict]) -> list[dict]:
@@ -355,12 +417,41 @@ def _cfg() -> dict:
             "min_confidence": 0.5, "lanes": ["haiku", "deepseek"], **(CFG.get("scan") or {})}
 
 
-def _spent_today(lane: str) -> float:
-    return db.q1("SELECT coalesce(sum(usd),0) s FROM calls WHERE lane=? AND at>=?", lane,
-                 int(time.mktime(time.strptime(db.today(), "%Y-%m-%d"))))["s"]
+def _spent_today():
+    day = db.today()
+    midnight = int(time.mktime(time.strptime(day, "%Y-%m-%d")))
+    return db.q1("SELECT (SELECT coalesce(sum(usd),0) FROM calls WHERE lane IN ('scan','scan_verify') AND at>=?)"
+                 "+(SELECT coalesce(sum(usd),0) FROM scan_reservations WHERE day=?)", midnight, day)[0]
 
 
-def due_files(limit: int) -> list[tuple[str, str, str]]:
+def _reserve_window(lane):
+    config = _cfg().get("rolling_limits") or {"scan": [12, 3000000], "scan_verify": [3, 1500000]}
+    max_calls, max_input = config[lane]
+    cutoff = now() - 5 * 3600
+    key = f"scan_starts:{lane}"
+    starts = db.kv_get(key)
+    if starts is None:
+        starts = [r["at"] for r in db.q("SELECT at FROM calls WHERE lane=? AND at>?", lane, cutoff)]
+    used = db.q1("SELECT coalesce(sum(in_tok),0) n FROM calls WHERE lane=? AND at>?", lane, cutoff)["n"]
+    starts = [at for at in starts if at > cutoff]
+    if len(starts) >= max_calls or used >= max_input:
+        raise claude.BudgetExhausted(f"Rolling background allowance for {lane}")
+    db.kv_set(key, [*starts, now()])
+
+
+def reserve_call(usd, lane=None):
+    # Parallel lenses share the same daily scanner budget with verification. An unanswered call may have spent its cap.
+    with db.tx():
+        day = db.today()
+        db.x("DELETE FROM scan_reservations WHERE day<?", day)
+        if _spent_today() + usd > _cfg()["daily_usd"]:
+            raise claude.BudgetExhausted("Daily scan and verification budget")
+        if lane:
+            _reserve_window(lane)
+        return db.x("INSERT INTO scan_reservations(day,usd) VALUES(?,?)", day, usd)
+
+
+def due_files(limit: int, risky: dict | None = None) -> list[tuple[str, str, str]]:
     """(repo, path, blob) never scanned or changed since their scan: changed first (new code is where bugs land),
     then never scanned, the files that needed the most fixes this year first."""
     seen = {(r["repo"], r["path"]): r["blob"] for r in db.q("SELECT repo, path, blob FROM scan_files")}
@@ -374,11 +465,8 @@ def due_files(limit: int) -> list[tuple[str, str, str]]:
                 continue
             (changed if old else fresh).append((repo, path, blob))
     heat = fix_history()
-    try:
+    if risky is None:
         risky = unreviewed_prs()
-    except Exception as e:
-        log("scan: unreviewed PRs unavailable", err=str(e)[:200])
-        risky = {}
     # declaration files (wiring, exceptions, DTOs, enums) ride along in every fix without holding its logic
     decl = re.compile(r"/(dependencies|exceptions|dtos?|enums?|constants|types|schemas?|index)\.(py|tsx?)$")
     # first what an unreviewed merge touched, then what needed the most fixes this year
@@ -416,32 +504,35 @@ def _store(repo: str, path: str, blob: str, res: dict) -> int:
         new += 1
     db.x("INSERT OR REPLACE INTO scan_files VALUES(?,?,?,?,?,?)", repo, path, blob, now(), ",".join(res["lanes"]),
          len(res["findings"]))
+    db.kv_set(f"scan_parts:{repo}:{path}", {})
     return new
 
 
 def run_job() -> dict:
     """One scan step: up to files_per_run due files while today's scan spend is under daily_usd, then verify."""
     c = _cfg()
-    if _spent_today("scan") >= c["daily_usd"]:
-        return {"scanned": 0, "why": "daily scan budget spent", **verify_job()}
-    due = due_files(c["files_per_run"])
+    if _spent_today() >= c["daily_usd"]:
+        return {"scanned": 0, "verified": 0, "cases": 0, "why": "daily scan budget spent"}
+    if db.q1("SELECT 1 FROM items WHERE claimed_by IS NOT NULL AND claimed_at>=? AND kind!='REVIEW' LIMIT 1", now()-900):
+        return {"scanned": 0, "why": "foreground work"}
+    try:
+        risky = unreviewed_prs()
+    except Exception:
+        return {"scanned": 0, "why": "PR metadata unavailable"}
+    due = due_files(c["files_per_run"], risky)
     stored = 0
     with ThreadPoolExecutor(4) as ex:
-        try:
-            risky = unreviewed_prs()
-        except Exception:
-            risky = {}
-        for (repo, path, blob), res in zip(due, ex.map(lambda d: _safe_scan(d[0], d[1], tuple(c["lanes"]), risky), due)):
-            if res is not None:
+        for (repo, path, blob), res in zip(due, ex.map(lambda d: _safe_scan(d[0], d[1], tuple(c["lanes"]), risky, d[2]), due)):
+            if res is not None and res.get("complete"):
                 stored += _store(repo, path, blob, res)
     out = {"scanned": len(due), "new_findings": stored, **verify_job()}
     log("scan", **out)
     return out
 
 
-def _safe_scan(repo, path, lanes, unreviewed=None):
+def _safe_scan(repo, path, lanes, unreviewed=None, blob=None):
     try:
-        return scan_file(repo, path, lanes=lanes, unreviewed=unreviewed)
+        return scan_file(repo, path, lanes=lanes, unreviewed=unreviewed, checkpoint=blob)
     except Exception as e:
         log("scan: file failed", repo=repo, path=path, err=str(e)[:200])
         return None
@@ -513,7 +604,7 @@ def make_case(r: dict, f: dict, v: dict) -> int | None:
     title = (v.get("title_es") or f["title"]).strip()[:90]
     iid = db.create_item("TASK", "plan", title, key, repo=r["repo"], urgency=1,
                          data={"summary": f["title"], "text": json.dumps(f, ensure_ascii=False), "dossier": dossier,
-                               "scan": r["id"], "from": "patrol", "patrol": True})
+                               "source_updated_at": source_date(r["repo"], r["path"]), "scan": r["id"], "from": "patrol", "patrol": True})
     if db.item(iid)["thread_key"] != key:  # folded into an open case doing the same work: never overwrite its dossier
         db.x("UPDATE scan_findings SET status='dup', item_id=?, updated_at=? WHERE id=?", iid, now(), r["id"])
         return None

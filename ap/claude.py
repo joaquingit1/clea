@@ -642,6 +642,8 @@ def _provider_ok() -> None:
 
 def _invoke(args: list[str], role: str, item_id: int | None, cwd: str, timeout: int, env: dict | None = None) -> dict:
     t0 = time.time()
+    from .freshness import eligible_dispatch
+    item_id = eligible_dispatch(item_id)
     lane = _lane(role)
     st = stopped()
     if st:  # no call leaves while the install is stopped: asking again is what the stop is there to end
@@ -654,6 +656,11 @@ def _invoke(args: list[str], role: str, item_id: int | None, cwd: str, timeout: 
     if pid and "--setting-sources" in args:
         args = list(args)
         args[args.index("--setting-sources") + 1] = ""  # project settings must not override the key's destination
+    reservation = None
+    if lane in ("scan", "scan_verify"):
+        from . import scan
+        cap = float(args[args.index("--max-budget-usd") + 1]) if "--max-budget-usd" in args else call_budget(role)
+        reservation = scan.reserve_call(cap, lane)
     try:
         from . import trace
         p = run(["claude", "-p", *args, "--output-format", "json"], cwd=cwd, timeout=timeout,
@@ -706,6 +713,7 @@ def _invoke(args: list[str], role: str, item_id: int | None, cwd: str, timeout: 
     why = " usage limit" if usage_limit else f" {res.strip().splitlines()[0][:60]}" if res.strip() else ""
     out["call_row"] = db.record_call("claude", lane, item_id, ok, dur, usd, in_tok, u.get("output_tokens", 0),
                                      f"{model_used}" + (f" {out.get('subtype', '')}{why}" if not ok else ""))
+    _record_usage(out["call_row"], u, reservation)
     if not ok and billing_refusal(low, out.get("api_error_status")):
         _remember_session(item_id, role, out.get("session_id"), cwd, t0)
         raise provider_stopped(res.strip().splitlines()[0] if res.strip() else "the provider refused the call for billing reasons")
@@ -744,12 +752,24 @@ def _invoke(args: list[str], role: str, item_id: int | None, cwd: str, timeout: 
     return out
 
 
+def _record_usage(call, usage, reservation):
+    if call is None:
+        return
+    with db.tx():
+        db.x("INSERT OR REPLACE INTO model_usage VALUES(?,?,?,?)", call, usage.get("input_tokens", 0),
+             usage.get("cache_creation_input_tokens", 0), usage.get("cache_read_input_tokens", 0))
+        if reservation is not None:
+            db.x("DELETE FROM scan_reservations WHERE id=?", reservation)
+
+
 def _codex(role: str, prompt: str, model: str, cwd: str, system: str, schema: dict | None, sandbox: str, network: bool,
            add_dirs: tuple, item_id: int | None, timeout: int, resumable: bool, session: str | None = None) -> dict:
     """The same call on the Codex engine (an install whose provider is OpenAI). Returns what _invoke returns: Codex's
     answer in the shape the stages already read, recorded in the same ledger, with the same pause on a plan limit or
     a lost sign-in."""
     from . import codex
+    from .freshness import eligible_dispatch
+    item_id = eligible_dispatch(item_id)
     st = stopped()
     if st:
         raise ClaudeLimited(f"stopped: {st['why']}")
@@ -763,6 +783,10 @@ def _codex(role: str, prompt: str, model: str, cwd: str, system: str, schema: di
         log("resuming interrupted session", item=item_id, role=role, sid=sid[:8])
         prompt = CONTINUE + news_for(item_id)
     lane, t0 = _lane(role), time.time()
+    reservation = None
+    if lane in ("scan", "scan_verify"):
+        from . import scan
+        reservation = scan.reserve_call(call_budget(role), lane)
     try:
         out = codex.invoke(prompt, model=mid, cwd=cwd, system=system, schema=schema, sandbox=sandbox, network=network,
                            add_dirs=tuple(add_dirs), resume=sid, effort=(CFG["openai"].get("effort") or {}).get(mid),
@@ -779,6 +803,7 @@ def _codex(role: str, prompt: str, model: str, cwd: str, system: str, schema: di
     out["call_row"] = db.record_call("claude", lane, item_id, ok, dur, usd,
                                      u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0), u.get("output_tokens", 0),
                                      mid + ("" if ok else f" {out.get('subtype', '')} {res.strip().splitlines()[0][:60] if res.strip() else ''}"))
+    _record_usage(out["call_row"], u, reservation)
     if not ok:
         if out.get("session_id") and item_id is not None and resumable:
             db.kv_set(_resume_key(item_id, role), {"sid": out["session_id"], "cwd": cwd, "at": int(time.time())})

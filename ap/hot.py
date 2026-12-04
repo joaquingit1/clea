@@ -269,6 +269,9 @@ def resume() -> None:
         began = PAUSE_FILE.stat().st_mtime
     except FileNotFoundError:
         return
+    from . import freshness
+    freshness.refresh_pr_dates()
+    freshness.reconcile()
     t = now()
     db.kv_set("pauses", [p for p in (db.kv_get("pauses") or []) if p[0] > t - SLEEP_KEEP_S] + [[t, round(t - began)]])
     PAUSE_FILE.unlink(missing_ok=True)

@@ -11,11 +11,12 @@ sources conflict the digest records the conflict instead of picking silently.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
 
-from . import db, muse, site, slack
+from . import db, muse, prefilter, freshness, site, slack
 from .core import CFG, VAR, log, now
 
 CTX_FILE = VAR / "slack-context.md"
@@ -54,7 +55,7 @@ def _corpus() -> str:
             if ch == alerts and m.get("bot_id"):
                 lines.append(f"[{time.strftime('%m-%d %H:%M', time.localtime(float(m['ts'])))}] ALERT {(m.get('text') or '')[:160]}")
                 continue
-            if not slack.is_human(m):
+            if not slack.is_human(m) or prefilter.from_message(m, ""):
                 continue
             who = slack.user_name(m.get("user"))
             tag = mine if m.get("user") == CFG["self_user_id"] else ""
@@ -63,8 +64,9 @@ def _corpus() -> str:
         if lines:
             out.append(f"## #{name}\n" + "\n".join(lines[-200:]))
     # thread replies and DMs already ingested (they carry the conversations aimed at him)
-    rows = db.q("SELECT source, channel, user, text, ts FROM events WHERE created_at>? AND source IN "
-                "('slack-dm','slack-thread','slack-mention') ORDER BY ts", now() - DAYS * 86400)
+    rows = db.q("SELECT source, channel, user, text, ts FROM events WHERE CAST(ts AS REAL)>? AND source IN "
+                "('slack-dm','slack-thread','slack-mention') ORDER BY ts", float(oldest))
+    rows = [r for r in rows if not prefilter.noise_reason(r["text"]) and (r["source"] != "slack-dm" or (CFG.get("slack") or {}).get("scan_dms", True))]
     if rows:
         out.append("## DMs, threads and mentions\n" + "\n".join(
             f"[{time.strftime('%m-%d %H:%M', time.localtime(float(r['ts'])))}] {slack.user_name(r['user'])}"
@@ -79,8 +81,12 @@ def refresh(force: bool = False) -> dict | None:
     if not force and now() < db.kv_get("context_backoff_until", 0):
         return None
     corpus = _corpus()
+    fingerprint = hashlib.sha256(corpus.encode()).hexdigest()
+    if not corpus.strip() or (not force and db.kv_get("context_fingerprint") == fingerprint):
+        db.kv_set("context_at", now())
+        return None
     prev = db.kv_get("slack_context")
-    if prev:  # carry the previous picture forward: the corpus is only the recent days
+    if prev and freshness.recent(prev.get("built_at")):  # carry the previous picture forward: the corpus is only the recent days
         corpus = "## Previous picture (built " + time.strftime("%m-%d %H:%M", time.localtime(prev.get("built_at", 0))) + \
                  "; update it, drop what is stale)\n" + json.dumps({k: prev.get(k) for k in ("summary", "priorities", "joaquin_focus", "incidents", "deadlines")}, ensure_ascii=False)[:12000] + "\n\n" + corpus
     me = site.first_name()
@@ -100,6 +106,7 @@ def refresh(force: bool = False) -> dict | None:
         return None
     ctx["built_at"] = now()
     db.kv_set("slack_context", ctx)
+    db.kv_set("context_fingerprint", fingerprint)
     db.kv_set("context_at", now())
     CTX_FILE.write_text(render(ctx))
     log("context refreshed", priorities=len(ctx["priorities"]), work=len(ctx["active_work"]))
@@ -161,7 +168,7 @@ def create_missing(missing: list[dict], source: str) -> int:
         ch, ts, root = _slack_ref(m.get("ref", ""))
         # no Slack evidence, no work item; the self-DM
         # holds the harness's own reports, and what they report on is already a case
-        if not ch or ch == CFG["self_dm_channel"]:
+        if not ch or ch == CFG["self_dm_channel"] or site.backlog(ts) or (ch.startswith("D") and not (CFG.get("slack") or {}).get("scan_dms", True)):
             continue
         # the ref is the model's copy of a [channel:ts]: read the message it names before it becomes a case. A garbled
         # ts made a case nobody could read (2026-10-14: backfill cited a teammate's ask as...137.676179, the thread is
@@ -175,6 +182,8 @@ def create_missing(missing: list[dict], source: str) -> int:
                 found=msg and msg["ts"], title=m["title"][:80])
             if not msg:
                 continue
+        if prefilter.from_message(msg, ""):
+            continue
         ts, root = msg["ts"], msg.get("thread_ts") or msg["ts"]
         if site.backlog(ts):
             continue  # asked before this install started: not work it was asked to take on (site.intake_since)

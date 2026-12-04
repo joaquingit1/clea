@@ -53,6 +53,48 @@ def tag(uid: str) -> str:
     return f"<@{uid}>"
 
 
+@scenario("spend", "A standalone ping, including one delivered through both search and channel history, consumes no model call")
+def standalone_ping_cost(s: Sim, ok: Checks):
+    s.world.post(TEAM_CH, ANA, tag(ME))
+    s.run()
+    s.run()
+    ok(not open_cases(s), "the ping left no open case", [(c["kind"], c["status"]) for c in s.cases()])
+    ok(not s.model_calls(), "the ping never reached a model", [role for role, _ in s.model_calls()])
+    ok(not s.asks(), "no answer was proposed", s.asks())
+
+
+@scenario("spend", "A replayed actionable message older than seven days costs nothing, even on an established install")
+def old_mention_cost(s: Sim, ok: Checks):
+    from ap import core, ingest
+
+    # Incoming Socket Mode messages can be replayed independently of every polling cursor.
+    old_ts = f"{core.now() - 8 * 86400:.6f}"
+    event = {"type": "message", "ts": old_ts, "user": ANA, "client_msg_id": "replay-a",
+             "text": f"{tag(ME)} checkout is charging twice. Can you investigate?"}
+    ingest._event_from_msg(TEAM_CH, event, "slack-socket", {"channel_kind": "team"})
+    s.run()
+    ok(not s.cases(), "an old replay cannot create a case", [(c["kind"], c["status"]) for c in s.cases()])
+    ok(not s.model_calls(), "no classifier or writer was called", [role for role, _ in s.model_calls()])
+    ok(not s.asks(), "no approval was proposed")
+
+
+@scenario("spend", "A queued reply expires after a week without new source activity, even if the worker just touched the case")
+def old_queued_reply_cost(s: Sim, ok: Checks):
+    s.world.post(ANA_DM, ANA, "checkout charged the same order twice. Can you check the invoice?")
+    s.ingest()
+    queued = replies(s)
+    if not ok(len(queued) == 1, "one fresh request queued before the pause", len(queued)):
+        return
+    case_id = queued[0]["id"]
+    s.wait(8 * 86400)
+    db.update_item(case_id, next_run_in=0)
+    calls = len(s.model_calls())
+    s.step()
+    ok(s.case(case_id)["status"] in ("expired", "dropped"), "stale queued work retired before a model call", s.case(case_id)["status"])
+    ok(len(s.model_calls()) == calls, "resuming did not spend on the old source", [r for r, _ in s.model_calls()[calls:]])
+    ok(not s.asks(), "no stale approval")
+
+
 # ---- A. direct messages ------------------------------------------------------------------------------------------------
 @scenario("dm", "A question in a DM becomes one case with a draft, asked for approval; approving sends exactly that draft to that DM")
 def dm_question(s: Sim, ok: Checks):
@@ -115,6 +157,7 @@ def dm_user_answers_first(s: Sim, ok: Checks):
     ok(len(s.asks()) == 0, "the ask is retired", s.asks())
     ok(s.sent_to_others() == [], "nothing sent by Clea", s.sent_to_others())
     ok(len(replies(s)) == 1, "still one case", len(replies(s)))
+    ok(all(case["status"] != "done" for case in replies(s)), "a reply the user sent does not count as work Clea resolved")
 
 
 @scenario("dm", "A thank-you after the user answered does not reopen the conversation or cost a drafting call")
@@ -975,12 +1018,31 @@ def starts_from_now(s: Sim, ok: Checks):
     ok(not s.model.calls, "none of it cost a model call", [c[0] for c in s.model.calls])
 
 
-@scenario("spend", "An install with no setup date (the first one) keeps its own windows: nothing is called backlog")
-def no_setup_date_no_line(s: Sim, ok: Checks):
+@scenario("spend", "An install without a setup date admits recent PRs and ignores source activity older than seven days")
+def no_setup_date_uses_rolling_week(s: Sim, ok: Checks):
     from ap import ingest, site
-    ok(site.intake_since() == 0 and not site.backlog(_days_ago(400)), "no line", site.intake_since())
-    old = s.world.pr("web", 21, "bo-chen", "feat(cart): five days old", updatedAt=_days_ago(5))
-    ok(ingest._maybe_review_item("web", old, requested=True) == 1, "a five day old pull request is still reviewed there")
+
+    ok(site.backlog(_days_ago(8)), "activity from eight days ago is outside the rolling window")
+    ok(not site.backlog(_days_ago(5)), "activity from five days ago is eligible")
+    recent = s.world.pr("web", 21, "bo-chen", "fix(cart): recent checkout change", createdAt=_days_ago(5), updatedAt=_days_ago(5))
+    ok(ingest._maybe_review_item("web", recent, requested=True) == 1, "the recent review enters the queue")
+
+
+@scenario("spend", "A bot update on an old PR costs nothing, while new human feedback makes an old PR eligible again")
+def review_source_activity(s: Sim, ok: Checks):
+    from ap import freshness, pr_activity
+
+    kwargs = {"createdAt": _days_ago(18), "updatedAt": _days_ago(1)}
+    bot_only = s.world.pr("web", 51, "bo-chen", "fix(cart): invoice rounding", **kwargs, timelineItems=[
+        {"author": {"__typename": "Bot"}, "body": "refresh checks", "createdAt": _days_ago(1)}
+    ])
+    with_feedback = s.world.pr("web", 52, "bo-chen", "fix(cart): coupon validation", **kwargs, review_comments=[
+        {"user": {"type": "User"}, "body": "The new coupon check double charges an invoice with a discount.", "created_at": _days_ago(1)}
+    ])
+    dates = pr_activity.qualify("web", [bot_only, with_feedback])
+    ok(not freshness.recent(dates[51]), "the bot update did not renew eligibility")
+    ok(freshness.recent(dates[52]), "recent human feedback on an old PR retained")
+    ok(not s.model_calls(), "checking eligibility never called a model")
 
 
 def _pr_case(s: Sim, kind: str, status: str, number: int, **pr) -> int:

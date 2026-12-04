@@ -90,9 +90,10 @@ def _active_rules_text() -> str:
 
 
 def mine(limit: int = 120) -> dict:
-    sigs = db.q("SELECT * FROM signals WHERE mined=0 AND kind NOT IN ('triage') ORDER BY id LIMIT ?", limit)
+    since = now() - 7 * 86400 if db.is_live() else 0
+    sigs = db.q("SELECT * FROM signals WHERE mined=0 AND at>=? AND kind NOT IN ('triage') ORDER BY id LIMIT ?", since, limit)
     # triage verdicts are only informative when later contradicted; include overturned ones
-    sigs += db.q("SELECT * FROM signals WHERE mined=0 AND kind='triage' AND json_extract(data,'$.class')!=json_extract(data,'$.first')")
+    sigs += db.q("SELECT * FROM signals WHERE mined=0 AND at>=? AND kind='triage' AND json_extract(data,'$.class')!=json_extract(data,'$.first')", since)
     if not sigs:
         return {"signals": 0}
     blob = "\n".join(f"#{s['id']} {s['kind']} item={s['item_id']}: {s['data'][:1800]}" for s in sigs)

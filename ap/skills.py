@@ -49,7 +49,7 @@ def route_of(role: str, cwd: str | None) -> str | None:
     if role in CODE_ROLES:
         repo = repo_of(cwd)
         return f"code@{repo}" if repo and f"code@{repo}" in ROUTES else "code"
-    if role in ("agent-ap-review", "review_verify", "self_verify", "verify_done", "critique"):
+    if role in ("agent-ap-review", "review_verify", "self_verify", "verify_done", "critique", "comments_verify", "agent-ap-comments"):
         return "review"
     return None
 
@@ -113,6 +113,8 @@ def pack(route: str | None) -> str:
             parts.append(f"## Skill {skill} (always loaded for this kind of session)\n{body}")
     if missing:  # a renamed heading must not silently drop a rule
         log("skill route section missing", route=route, missing=missing)
+        if route == "review":
+            raise ValueError("Required review gauntlet section unavailable: " + ", ".join(missing))
     if not parts:
         return ""
     return ("# Engineering rules for this session (loaded by the harness; follow them, do not re-load them)\n"

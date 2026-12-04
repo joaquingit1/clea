@@ -175,11 +175,65 @@ def words(text: str) -> tuple[list[str], str]:
     return [_fold(w) for w in toks], t
 
 
+_WORK = re.compile(r"\b(?:bug|error|issue|ticket|regresi[oó]n|falla\w*|broken|crash\w*|implemen\w*|feature|feat|"
+                   r"arregl\w*|investig\w*|corr[ie]\w*|revis\w*|review|producto|prod(?:uction)?|bloque\w*|"
+                   r"no (?:se |me |nos |les )?(?:pued\w*|carg\w*|dej\w*|guard\w*|funcion\w*|aparec\w*)|"
+                   r"fails?|failing|cannot|unable|missing|outage|regression|reproduc\w*|[A-Z][A-Z0-9_]{1,15}-\d+)\b", re.I)
+_CHAT = re.compile(r"\b(?:merge[oó] el pr|se merge[oó]|ya (?:se )?merge[oó]|sigue abierto|quedamos en charlar|"
+                   r"(?:lo |nos )?(?:vemos|charlamos|hablamos) en (?:la |el )?(?:daily|reuni[oó]n)|"
+                   r"te (?:lleg[oó]|avisaron)|ten[eé]s un (?:segundo|minuto)|c[oó]mo (?:est[aá]s|and[aá]s)|"
+                   r"how are you|are you around|(?:hoy|ma[ñn]ana) hay (?:daily|reuni[oó]n))\b", re.I)
+
+
+_SOCIAL_REPLY = re.compile(
+    r"(?:yendo|estamos|eso|ojo|final boss|(?:buenardo |dale )?voy|(?:si |sisi )?estoy viendo eso ahora|"
+    r"(?:ya )?nos vemos(?: en (?:la |el )?(?:daily|reunion))?|"
+    r"(?:los |les )?(?:espero|espeor) en (?:la |el )?(?:daily|reunion)|"
+    r"(?:estamos (?:todos )?en (?:la |el )?)?(?:product review|daily)(?: o (?:product review|daily))?)"
+)
+
+
+_INVITATION = re.compile(r"\b(?:demo[s]?|presentaci[oó]n|workshop|taller)\b", re.I)
+_INVITE_LANGUAGE = re.compile(r"\b(?:recomiendo (?:estar|asistir)|(?:los|les) (?:invitamos|esperamos)|"
+                              r"nos vemos (?:hoy|ma[ñn]ana)|est[aá]n invitados|join us|see you (?:there|tomorrow))\b", re.I)
+_RELEASE = re.compile(r"(?:^|\n)\s*(?::[\w+-]+:|🚀)?\s*(?:ya est[aá] disponible|we(?:'ve| have) shipped|now available)\b", re.I)
+_RELEASE_CREDIT = re.compile(r"\b(?:construid[oa] (?:con .{0,30} )?por|built by|shipped by)\b", re.I)
+
+
+def conversational(text: str) -> bool:
+    if not text:
+        return False
+    # Invitations and release credits can mention the whole squad. Preserve real requests in the same message.
+    if ((_INVITATION.search(text) and _INVITE_LANGUAGE.search(text)) or
+            (_RELEASE.search(text) and _RELEASE_CREDIT.search(text))):
+        prose = re.sub(r"<https?://[^>|]+(?:\|([^>]+))?>", lambda m: m[1] or "", text)
+        if not _WORK.search(prose) and "?" not in prose and "¿" not in prose:
+            return True
+    clauses = [part.strip(" ¿¡") for part in re.split(r"[.!?;\n]+", text) if part.strip(" ¿¡")]
+    if clauses and all(_CHAT.search(clause) for clause in clauses) and not (_WORK.search(text) or _TOPIC.search(text) and len(clauses) > 1):
+        return True
+    # Match the entire utterance. Adding a symptom, link or concrete request keeps it in intake.
+    if "?" in text and not re.search(r"daily|reuni[oó]n|product review", text, re.I):
+        return False
+    tokens, _ = words(text)
+    return bool(_SOCIAL_REPLY.fullmatch(" ".join(tokens)))
+
+
+_TOPIC = re.compile(r"\b(?:fix|deployment|incident|build|dashboard|portal|asistencia|calificaci\w*|boletas?|horarios?|"
+                    r"not working|doesn.t work|implement|on.call|producci[oó]n|school|alumn[oa]s?)\b", re.I)
+
+
+def fast_work(text: str, files=()) -> bool:
+    return bool(files or (not conversational(text) and (_WORK.search(text or "") or _TOPIC.search(text or ""))))
+
+
 def noise_reason(text: str, *, user: str = "", self_id: str = "", bot: bool = False, subtype: str | None = None,
                  files=(), media=()) -> str | None:
     """Why this message never needs a model, or None when it might. Pure function: no I/O."""
     text = text or ""
     if self_id and user == self_id:
+        if conversational(text) and not files and not media:
+            return "conversation"
         # his own messages only matter to the triage as open loops: a commitment, a question he is waiting on,
         # a tag or a PR he posted for someone
         return None if (COMMITMENT.search(text) or OWN_KEEP.search(text)) else "own"
@@ -215,11 +269,52 @@ def noise_reason(text: str, *, user: str = "", self_id: str = "", bot: bool = Fa
             return "laughter" if all(k == "laugh" for k in kinds) else "ack"
     if len(ws) <= 3 and not question and all(LAUGH.match(w) for w in ws):
         return "laughter"
-    return None
+    return "conversation" if conversational(text) else None
+
+
+_USER_ONLY = re.compile(r"(?:<@[A-Za-z0-9_]+(?:\|[^>]+)?>[\s,!?.]*)+")
+
+
+def bare_root_ping(text, ts, thread_ts=None, files=(), media=(), attachments=()):
+    if not ts or (thread_ts and thread_ts != ts) or files or media:
+        return False
+    lines = (text or "").strip().splitlines()
+    if not lines or not _USER_ONLY.fullmatch(lines[0].strip()):
+        return False
+    # Search sometimes repeats the exact message in a dated attribution. Links and extra content are evidence.
+    if any(not re.fullmatch(r"\[[^\]]+\] [^:\n]+: " + re.escape(lines[0].strip()), line.strip()) for line in lines[1:]):
+        return False
+    for attachment in attachments or ():
+        if any(attachment.get(k) for k in ("files", "image_url", "original_url", "title_link", "fields")):
+            return False
+        if any(v and v.strip() != lines[0].strip() for v in (attachment.get("text"), attachment.get("title"))):
+            return False
+    return True
+
+
+def bare_message_ping(m):
+    if not _USER_ONLY.fullmatch((m.get("text") or "").strip()):
+        return False
+    from . import slack
+    return bare_root_ping(slack.message_text(m), m.get("ts"), m.get("thread_ts"),
+                          m.get("files"), media_urls(m), m.get("attachments"))
+
+
+def huddle_invite(messages, root_ts):
+    """A tag in a call invites someone to the call. Written work in that thread still counts."""
+    if not messages or messages[0].get("ts") != root_ts or messages[0].get("subtype") != "huddle_thread":
+        return False
+    for m in messages[1:]:
+        text = re.sub(r"<https?://(?:[^/>]+\.)?granola\.(?:ai|so)[^>]*>", "", m.get("text") or "", flags=re.I)
+        if fast_work(text, m.get("files")) or media_urls(m) or "?" in text:
+            return False
+    return True
 
 
 def from_message(m: dict, self_id: str) -> str | None:
     """noise_reason for a raw Slack message dict."""
+    if bare_message_ping(m):
+        return "bare_mention"
     return noise_reason(m.get("text") or "", user=m.get("user") or "", self_id=self_id,
                         bot=bool(m.get("bot_id")) and not m.get("user"), subtype=m.get("subtype"),
                         files=m.get("files") or [], media=media_urls(m))
@@ -247,6 +342,8 @@ def from_event(ev, self_id: str) -> str | None:
     """noise_reason for a stored event row (payload carries files/subtype/media since 2026-09-30; older rows only names)."""
     import json
     p = json.loads(ev["payload"] or "{}")
+    if p.get("bare_root_ping") is True or ("bare_root_ping" not in p and bare_root_ping(ev["text"], dict(ev).get("ts"), dict(ev).get("thread_ts"), p.get("files_meta") or p.get("files"), p.get("media"))):
+        return "bare_mention"
     return noise_reason(ev["text"] or "", user=ev["user"] or "", self_id=self_id, bot=bool(p.get("bot")),
                         subtype=p.get("subtype"), files=p.get("files_meta") or p.get("files") or [], media=p.get("media") or [])
 
@@ -268,6 +365,8 @@ def drop_event(ev_id: int, reason: str) -> None:
     from . import db
     db.x("UPDATE events SET triaged=1 WHERE id=?", ev_id)
     db.add_signal("prefilter", {"event_id": ev_id, "reason": reason})
+    from . import audit
+    audit.decision("skip", "prefilter_" + reason.split(":")[0], event=ev_id)
     count("prefiltered", reason)
 
 

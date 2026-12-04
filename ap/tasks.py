@@ -530,7 +530,8 @@ def _own_pr_review_thread(it: dict) -> dict | None:
 
 
 def investigate(it: dict) -> None:
-    if _folded(it):
+    from . import tickets
+    if _folded(it) or tickets.skip_inactive(it):
         return
     own = _own_pr_review_thread(it)
     if own and it["data"].get("parent"):
@@ -618,6 +619,16 @@ def investigate(it: dict) -> None:
         rec = "build"
     if rec == "build" and (dossier["needs_migration"] or (it["data"].get("proposal") is True and not builds(dossier))):
         rec = "propose"
+    unresolved = dossier.get("root_cause_status") == "unknown" and dossier.get("problem_kind") in ("bug", "incident")
+    if it["kind"] in ("TASK", "INCIDENT") and dossier["in_fence"] and unresolved and rec != "build":
+        if not it["data"].get("evidence_retry"):
+            db.update_item(it["id"], status="telemetry", note=site.t("Gather primary evidence", "Buscar evidencia de la causa"),
+                           data={"dossier": dossier, "evidence_retry": True, "telemetry_done": False})
+        else:
+            reason = it["data"].get("telemetry_error") or " ".join(dossier.get("questions") or []) or site.t("Missing primary evidence", "Falta evidencia de la causa")
+            db.update_item(it["id"], status="blocked", note=reason[:300],
+                           data={"dossier": dossier, "evidence_blocked": True, "needs_you": True, "blocked_reason": reason[:500]})
+        return
     nxt = {"build": "plan", "propose": "propose", "ask": "reply_draft", "drop": "dropped", "info": "dropped"}[rec]
     # the note says why a drop is a drop: 33 of 43 were out of the fence, and #439's 'dossier: drop (unknown)' on
     # 10-05 (admissions, not ours) was filed as 'dropped via an error path, not a real diagnosis'
@@ -2571,6 +2582,9 @@ VET_START = {"TASK": "investigate", "INCIDENT": "investigate", "IDEA": "investig
 def vet(it: dict) -> None:
     """Opus reads the RAW conversation before a small model's proposal becomes a case
 ."""
+    from . import tickets
+    if tickets.skip_inactive(it):
+        return
     ctx = _context(it)
     owner = it["data"].get("from_reply")
     if owner:  # the answer in this thread is the reply case's; a second REPLY here was a duplicate ask (#412 on 10-02)

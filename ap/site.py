@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -39,16 +40,15 @@ def intake_since() -> float:
     backlog it may pick up (config intake.backlog_days: 2 unless set, 0 starts from now). A new install used to take
     on everything it could see: every open pull request with red CI or an open thread, every pull request waiting
     for a review, a week of tickets and two weeks of Slack. On 2026-11-10 one did that in its first four hours, 116
-    cases and 86 USD, most of it on work nobody had asked it to start. An install that was never set up through the
-    onboarding (the first one) has no such moment and keeps its own windows: 0."""
+    cases and 86 USD, most of it on work nobody had asked it to start. All installations also apply a seven-day rolling cutoff."""
     done = (CFG.get("setup") or {}).get("completed_at")
     if not done:
-        return 0.0
+        return time.time() - 7 * 86400
     try:
         days = float((CFG.get("intake") or {}).get("backlog_days", 2))
     except (TypeError, ValueError):
         days = 2.0
-    return float(done) - max(0.0, days) * 86400
+    return max(time.time() - 7 * 86400, float(done) - max(0.0, days) * 86400)
 
 
 def backlog(when) -> bool:

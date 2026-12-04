@@ -92,7 +92,7 @@ def _render_batch(evs) -> str:
         root = ev["thread_ts"] or (ev["ts"] if p.get("reply_count") else "")
         if root and tk not in contexts:
             try:
-                contexts[tk] = "\n".join("  " + l for l in slack.thread_text(ev["channel"], root, max_chars=12000).splitlines())
+                contexts[tk] = "\n".join("  " + l for l in slack.thread_text(ev["channel"], root, max_chars=4500).splitlines())
             except Exception:
                 contexts[tk] = "  (thread unavailable)"
         who = slack.user_name(ev["user"]) if ev["user"].startswith("U") else f"bot:{ev['user']}"
@@ -156,14 +156,20 @@ def _demand(ev, key: str, r: dict) -> None:
     db.kv_set(f"demand:{key}", led)
 
 
-def run_batch(limit: int = 25) -> int:
+def drain_alerts():
     from . import alerts
     for ev in db.q("SELECT * FROM events WHERE triaged=0 AND source='slack-alerts' ORDER BY created_at LIMIT 50"):
         try:
-            alerts.ingest(ev)  # deterministic ledger, no model
+            alerts.ingest(ev)
         except Exception as e:
             log("alerts ledger failed", event=ev["id"], err=str(e)[:200])
-            db.x("UPDATE events SET triaged=1 WHERE id=?", ev["id"])
+
+
+def run_batch(limit: int = 25) -> int:
+    from . import freshness
+    freshness.retire_old_events()
+    limit = min(limit, max(1, int(CFG.get("intake", {}).get("triage_batch", 12))))
+    drain_alerts()
     # deterministic prefilter before any model: gifs, emoji, acks, greetings, bot noise and his own non-commitment
     # messages never reach the triage model
     from . import prefilter
@@ -174,7 +180,7 @@ def run_batch(limit: int = 25) -> int:
     # belt and braces for the ingest-time fast path: anything aimed at the user that is still untriaged
     # goes to the reply lane now, without a model
     from . import ingest
-    for ev in db.q("SELECT * FROM events WHERE triaged=0 AND user!=? ORDER BY created_at LIMIT 50", SELF):
+    for ev in db.q("SELECT * FROM events WHERE triaged=0 AND source!='slack-alerts' AND user!=? ORDER BY created_at LIMIT 50", SELF):
         payload = json.loads(ev["payload"] or "{}")
         extra = {"channel_kind": payload.get("channel_kind") or ("dm" if ev["channel"].startswith("D") else "")}
         msg = {"ts": ev["ts"], "user": ev["user"], "text": ev["text"], "thread_ts": ev["thread_ts"] or None}
@@ -185,14 +191,14 @@ def run_batch(limit: int = 25) -> int:
                 log("triage: aimed event routed to the reply lane", event=ev["id"])
             except Exception as e:
                 log("triage: fast reply failed", event=ev["id"], err=str(e)[:200])
-    evs = db.q("SELECT * FROM events WHERE triaged=0 ORDER BY created_at LIMIT ?", limit)
+    evs = db.q("SELECT * FROM events WHERE triaged=0 AND source!='slack-alerts' ORDER BY created_at LIMIT ?", limit)
     if not evs:
         return 0
-    ctx = context.render(limit=5000)
+    ctx = context.render(limit=2500)
     open_items = "\n".join(f"#{r['id']} {r['kind']} [{r['status']}] {r['title'][:100]}" for r in db.q(
         "SELECT id, kind, status, title FROM items WHERE status NOT IN ('done','dropped','expired','failed') "
-        "AND kind IN ('TASK','INCIDENT','IDEA','REPLY','OPEN_LOOP') ORDER BY id DESC LIMIT 60"))
-    prompt = ((ctx + "\n\n" if ctx else "") + "Classify each event below. One result per event_id. Use the Slack "
+        "AND kind IN ('TASK','INCIDENT','IDEA','REPLY','OPEN_LOOP') ORDER BY id DESC LIMIT 25"))
+    prompt = ((ctx + "\n\n" if ctx else "") + "Ignore social chatter, scheduling, and status-only updates. A tag alone does not require a reply. Classify each event below. One result per event_id. Use the Slack "
               "context for ownership, what is already handled and what matters now. If an event is about the SAME "
               "problem or request as an open item below (e.g. another alert of the same incident, a follow-up "
               "message), set duplicate_of to that item id instead of starting new work. If it is the same request or "

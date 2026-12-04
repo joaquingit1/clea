@@ -21,7 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import claude, db, finders, gh, muse, site, slack, triage, worktree
+from . import claude, db, finders, freshness, gh, muse, site, slack, triage, worktree
 from .core import CFG, DATA, HOME, RULES, VAR, log, now
 
 CASES = DATA / "evals/cases"
@@ -31,14 +31,25 @@ RESULTS.mkdir(parents=True, exist_ok=True)
 SELF = CFG["self_user_id"]
 
 
-def _load(suite: str) -> list[dict]:
+def _all_cases(suite: str) -> list[dict]:
     f = CASES / f"{suite}.jsonl"
-    return [json.loads(l) for l in f.read_text().splitlines() if l.strip()] if f.exists() else []
+    if not f.exists():
+        return []
+    rows = (json.loads(line) for line in f.read_text().splitlines() if line.strip())
+    return list({case["id"]: case for case in rows}.values())
+
+
+def _load(suite: str) -> list[dict]:
+    cases = _all_cases(suite)
+    if not db.is_live():
+        return cases
+    recent_signals = {f"signal:{r['id']}" for r in db.q("SELECT id FROM signals WHERE at>=?", now()-freshness.WEEK)} if suite=="signal" else set()
+    return [c for c in cases if freshness.recent(c.get("ts") or c.get("source_at")) or c.get("id") in recent_signals]
 
 
 def _append(suite: str, cases: list[dict]) -> int:
-    have = {c["id"] for c in _load(suite)}
-    new = [c for c in cases if c["id"] not in have]
+    have = {c["id"] for c in _all_cases(suite)}
+    new = list({c["id"]: c for c in cases if c["id"] not in have}.values())
     with (CASES / f"{suite}.jsonl").open("a") as f:
         for c in new:
             f.write(json.dumps(c, ensure_ascii=False) + "\n")
@@ -46,14 +57,14 @@ def _append(suite: str, cases: list[dict]) -> int:
 
 
 # ---- seeding from history ----------------------------------------------------
-def seed_triage(days: int = 21, max_cases: int = 80) -> int:
+def seed_triage(days: int = 7, max_cases: int = 80) -> int:
     """Root messages by others in the squad channels; label = did the user reply in the thread."""
-    oldest = f"{time.time() - days * 86400:.6f}"
+    oldest = f"{time.time() - min(days, 7) * 86400:.6f}"
     cases = []
     chans = [CFG["team_channel"]] + CFG.get("watched_channels", [])
     for ch in chans:
         for m in slack.history(ch, oldest, pages=10):
-            if m.get("user") in (SELF, None) or not slack.is_human(m) or float(m["ts"]) > time.time() - 2 * 86400:
+            if not freshness.recent(m.get("ts")) or m.get("user") in (SELF, None) or not slack.is_human(m) or float(m["ts"]) > time.time() - 2 * 86400:
                 continue
             replied = False
             if m.get("reply_count"):
@@ -71,10 +82,10 @@ def seed_triage(days: int = 21, max_cases: int = 80) -> int:
     return _append("triage", pick)
 
 
-def seed_review(days: int = 60, max_cases: int = 40) -> int:
+def seed_review(days: int = 7, max_cases: int = 40) -> int:
     """Human review comments from the squad on merged squad PRs = defects the finders should catch."""
     handles = set(CFG.get("github_team_handles", [])) | {CFG["self_github"]}
-    since = (dt.date.today() - dt.timedelta(days=days)).isoformat()
+    since = (dt.date.today() - dt.timedelta(days=min(days, 7))).isoformat()
     cases = []
     for repo in CFG["repos"]:
         try:
@@ -88,12 +99,12 @@ def seed_review(days: int = 60, max_cases: int = 40) -> int:
                 who = c["user"]["login"]
                 if who not in handles or who == (p.get("author") or {}).get("login") or c.get("in_reply_to_id"):
                     continue
-                if len(c["body"]) < 40:
+                if not freshness.recent(c.get("created_at")) or len(c["body"]) < 40:
                     continue
                 cases.append({"id": f"review:{repo}#{p['number']}:{c['id']}", "repo": repo, "pr": p["number"],
                               "commit": c.get("original_commit_id") or c.get("commit_id"), "path": c.get("path"),
                               "line": c.get("original_line") or c.get("line"), "comment": c["body"][:1500],
-                              "reviewer": who})
+                              "reviewer": who, "source_at": c.get("created_at")})
     random.seed(11)
     random.shuffle(cases)
     return _append("review", cases[:max_cases])
@@ -235,7 +246,7 @@ def _gate_rule(rule: dict, bases: dict | None, stop=None) -> dict:
             cs = [c for c in _load("signal") if c["lane"] == lane][:10]
             r = run_signal(cs, lane, stop=stop) if cs else None
         if r is None:
-            return {"": 1.0}  # an empty suite has nothing to regress
+            return None  # no current evidence to approve a rule
         return {c["id"]: c["score"] for c in r["cases"]} or None
 
     bases = {} if bases is None else bases

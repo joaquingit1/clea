@@ -187,7 +187,7 @@ class Sim:
 
     # ---- wiring ---------------------------------------------------------------------------------------------------
     def _wire(self) -> None:
-        from ap import claude, gh, guardcall, impact, muse, slack
+        from ap import claude, gh, guardcall, impact, muse, pr_activity, slack
         time.time = lambda: _real_time() + self.offset
         slack.client = lambda: _Client(self.world)
         slack.token = lambda: "xoxp-sim"
@@ -198,7 +198,9 @@ class Sim:
         guardcall.act = self._guard_act
         for name in ("pr_list", "pr_search"):
             setattr(gh, name, lambda repo, search="", *a, **k: self._prs(repo, search))
-        gh.pr_view = lambda repo, n: self._pr(repo, n)
+        gh.pr_view = self._pr
+        gh.review_target = lambda repo, n: self.world.prs.get((repo, int(n)), {})
+        pr_activity._read = self._pr_activity
         gh.pr_diff = lambda repo, n: self._pr(repo, n).get("diff", "")
         gh.reviews = lambda repo, n: list(self._pr(repo, n).get("reviews", []))
         gh.review_comments = gh.issue_comments = lambda repo, n: []
@@ -207,7 +209,7 @@ class Sim:
         gh.failed_runs = lambda repo, sha: []
         gh.required_checks = lambda repo: []
         gh.deployed_shas = lambda repo, envname: []
-        gh.api = lambda path, *a, **k: (_ for _ in ()).throw(RuntimeError(f"the simulation has no GitHub API route {path}"))
+        gh.api = self._github_api
         if not self.live:
             claude.lean = self.model.lean
             claude.build = self.model.build
@@ -248,6 +250,24 @@ class Sim:
             raise RuntimeError(f"gh pr view {repo}#{n}: not found")
         return pr
 
+    def _pr_activity(self, repo: str, projections: dict) -> dict:
+        snapshots = {}
+        for number in projections:
+            pr = self.world.prs.get((repo, number))
+            page = {"hasNextPage": False, "hasPreviousPage": False, "startCursor": None, "endCursor": None}
+            snapshots[f"p{number}"] = None if not pr else {
+                "createdAt": pr["createdAt"], "updatedAt": pr["updatedAt"],
+                "timelineItems": {"nodes": pr.get("timelineItems", []), "pageInfo": page},
+                "commits": {"nodes": pr.get("commits", []), "pageInfo": page},
+            }
+        return snapshots
+
+    def _github_api(self, path: str, **kwargs):
+        match = re.fullmatch(r"repos/[^/]+/([^/]+)/pulls/(\d+)/comments(?:\?.*)?", path)
+        if match:
+            return self._pr(match[1], int(match[2])).get("review_comments", [])
+        raise RuntimeError(f"the simulation has no GitHub API route {path}")
+
     def _prs(self, repo: str, search: str) -> list[dict]:
         rows = [p for (r, _), p in self.world.prs.items() if r == repo]
         if "is:open" in search:
@@ -265,7 +285,7 @@ class Sim:
         """A fresh workspace and an empty database; `config` is merged over the base install for this scenario."""
         from ap import approvals, impact, slack
         for t in ("events", "items", "transitions", "artifacts", "signals", "calls", "budget", "kv", "prs", "merge_deps", "branches",
-                  "console_msgs", "rules"):
+                  "console_msgs", "rules", "decision_log", "model_usage", "scan_reservations"):
             db.x(f"DELETE FROM {t}")
         cfg = base_config()
         if config:

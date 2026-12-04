@@ -12,12 +12,12 @@ import json
 import re
 import time
 
-from . import cases, db, gh, merge_order, site, slack
+from . import cases, db, freshness, gh, merge_order, site, slack
 from .core import CFG, log, now
 
 SELF = CFG["self_user_id"]
 TEAM = set(CFG.get("team_members", {}).keys()) - {"_note"}
-THREAD_TTL_S = 5 * 86400
+THREAD_TTL_S = 7 * 86400
 DM_SESSION_S = 6 * 3600
 
 
@@ -26,7 +26,7 @@ def _cursor(name: str) -> str:
     if c is None:
         c = f"{time.time() - 4 * 3600:.6f}"
         db.kv_set(f"cursor:{name}", c)
-    return c
+    return str(max(float(c), site.intake_since()))
 
 
 def _aimed(ch: str, m: dict, extra: dict) -> bool:
@@ -59,7 +59,11 @@ def _fast_reply(ev_key: str, ch: str, m: dict, extra: dict) -> None:
     # keyed by thread. A short debounce lets a burst of messages land before drafting.
     tk = f"slack:{ch}:dm" if dm else f"slack:{ch}:{m.get('thread_ts') or m['ts']}"
     ev = db.q1("SELECT id FROM events WHERE key=?", ev_key)
-    text = slack.render(m.get("text") or "")
+    from . import prefilter
+    if site.backlog(m["ts"]) or prefilter.bare_message_ping(m):
+        prefilter.drop_event(ev["id"], "stale_or_bare_ping")
+        return
+    text = slack.render(slack.message_text(m))
     existing = reply_case(tk, dm)
     if existing:
         if existing["kind"] == "REPLY":
@@ -174,7 +178,7 @@ def _ignored(ch: str) -> bool:
 
 
 def _event_from_msg(ch: str, m: dict, source: str, extra: dict | None = None) -> bool:
-    if _ignored(ch):
+    if _ignored(ch) or site.backlog(m["ts"]):
         return False
     key = f"slack:{ch}:{m['ts']}"
     extra = extra or {}
@@ -184,9 +188,11 @@ def _event_from_msg(ch: str, m: dict, source: str, extra: dict | None = None) ->
     if _channels().get(ch) == "alerts" and (not m.get("thread_ts") or m.get("thread_ts") == m["ts"]) \
             and (m.get("bot_id") or m.get("subtype") == "bot_message"):  # a person writing there is not an alert
         source = "slack-alerts"
+    elif source == "slack-alerts":
+        source = "slack-channel"
     from . import prefilter
     payload = {"channel_name": extra.get("channel_name"),
-               "reply_count": m.get("reply_count", 0), "files": [f.get("name") for f in m.get("files", [])],
+               "bare_root_ping": prefilter.bare_message_ping(m), "reply_count": m.get("reply_count", 0), "files": [f.get("name") for f in m.get("files", [])],
                # attachment metadata and message shape for the deterministic prefilter
                "files_meta": prefilter.file_meta(m), "media": prefilter.media_urls(m), "subtype": m.get("subtype"),
                "bot": bool(m.get("bot_id")) and not m.get("user"),
@@ -284,15 +290,10 @@ def _self_loop(ch: str, m: dict, ev_key: str) -> None:
             log("ingest: his follow-up closed a loop", item=loop["id"], ch=ch, thread=root)
 
 
-import threading as _threading
-
-_threads_lock = _threading.RLock()  # the watch list is one kv value rewritten whole by several jobs
-
-
 def watch_thread(ch: str, thread_ts: str, seen_ts: str, self_msg: bool = False, root: bool = False) -> None:
     if _ignored(ch):
         return
-    with _threads_lock:
+    with db.tx():
         threads = db.kv_get("threads", {})
         k = f"{ch}:{thread_ts}"
         prev = threads.get(k, {})
@@ -481,7 +482,7 @@ def socket_listener(stop) -> None:
                     poll_dm(ch)
                 if tts:
                     watch_thread(ch, tts, "0")
-                    poll_threads()
+                    poll_threads(only=f"{ch}:{tts}")
             except Exception as e:
                 log("ingest: socket poll failed", ch=ch, err=str(e)[:160])
 
@@ -547,73 +548,87 @@ def unanswered_sweep(hours: int = 12, quiet_s: int = 2 * 3600) -> int:
     return n
 
 
-def poll_channels() -> int:
-    n = 0
-    # DMs first: they are the most likely to be aimed at him and the cheapest to poll
-    #
-    try:
-        for im in (slack.ims() if (CFG.get("slack") or {}).get("scan_dms", True) else []):
-            ch = im["id"]
-            if ch == CFG["self_dm_channel"] or im.get("is_user_deleted"):
-                continue
-            cur = _cursor(f"dm:{ch}")
-            msgs = slack.history(ch, cur, pages=2)
-            newest = cur
-            for m in msgs:
-                newest = max(newest, m["ts"], key=float)
-                if slack.is_human(m):
-                    n += _event_from_msg(ch, m, "slack-dm", {"channel_kind": "dm"})
-            db.kv_set(f"cursor:dm:{ch}", newest)
-    except Exception as e:
-        log("ingest: dm poll failed", err=str(e)[:200])
+def poll_alerts():
+    from . import triage
     for ch, kind in _channels().items():
-        n += poll_channel(ch, kind)
+        if kind == "alerts" and not _ignored(ch):
+            poll_channel(ch, kind)
+    triage.drain_alerts()
+
+
+def poll_dms(limit=None):
+    if not (CFG.get("slack") or {}).get("scan_dms", True):
+        return 0
+    if limit is None:
+        directory = slack.ims()
+    else:
+        cached = db.kv_get("dm_poll_directory") or {}
+        if now() - cached.get("at", 0) >= 600:
+            cached = {"at": now(), "channels": [m["id"] for m in slack.ims() if not m.get("is_user_deleted")]}
+            db.kv_set("dm_poll_directory", cached)
+        directory = [{"id": ch} for ch in cached["channels"]]
+    last = db.kv_get("dm_poll_times") or {}
+    channels = [m["id"] for m in directory if not m.get("is_user_deleted") and m["id"] != CFG["self_dm_channel"]]
+    n = 0
+    for ch in sorted(channels, key=lambda c: last.get(c, 0))[:limit]:
+        try:
+            n += poll_dm(ch)
+        except Exception as exc:
+            log("ingest: dm poll failed", ch=ch, err=str(exc)[:160])
+        last[ch] = now()
+    db.kv_set("dm_poll_times", {ch: last[ch] for ch in channels if ch in last})
     return n
 
 
-def poll_threads() -> int:
-    threads = db.kv_get("threads", {})
-    n, keep = 0, {}
-    # threads of open cases first: their news can make running work redundant
-    hot = {r["thread_key"].removeprefix("slack:") for r in db.q(f"SELECT thread_key FROM items WHERE status NOT IN {db.TERMINAL} AND thread_key LIKE 'slack:%'")}
-    for k, v in sorted(threads.items(), key=lambda kv: kv[0] not in hot):
-        if now() - v["touched"] > THREAD_TTL_S:
-            continue
-        ch, tts = k.split(":", 1)
-        if _ignored(ch):
-            continue  # dropped from the watch list too
-        keep[k] = v
+def poll_channels(include_alerts: bool = True, include_dms: bool = True) -> int:
+    n = 0
+    if include_dms:
         try:
-            msgs = slack.replies(ch, tts, oldest=v["seen"])
-        except Exception as e:
-            if "thread_not_found" in str(e) or "channel_not_found" in str(e):
-                keep.pop(k, None)  # a phantom root (deleted message or a bad ts): stop polling it
-                log("ingest: watched thread gone", thread=k)
-            else:
-                log("ingest: replies failed", thread=k, err=str(e)[:160])
-            continue
-        for m in msgs:
-            if float(m["ts"]) <= float(v["seen"]) or m["ts"] == tts:
+            n = poll_dms()
+        except Exception as exc:
+            log("ingest: DM directory unavailable", error=type(exc).__name__)
+    for ch, kind in _channels().items():
+        if include_alerts or kind != "alerts":
+            n += poll_channel(ch, kind)
+    return n
+
+
+def poll_threads(only=None, limit=None) -> int:
+    """Socket events read only their thread. Scheduled batches rotate through the watch list."""
+    threads = db.kv_get("threads", {})
+    hot = {r["thread_key"].removeprefix("slack:") for r in db.q(
+        f"SELECT thread_key FROM items WHERE status NOT IN {db.TERMINAL} AND thread_key LIKE 'slack:%'")}
+    keys = [only] if only in threads else [] if only is not None else sorted(
+        threads, key=lambda k: (threads[k].get("polled", 0), k not in hot))
+    n = 0
+    for key in keys[:limit]:
+        original = threads[key]
+        ch, tts = key.split(":", 1)
+        remove = now() - original["touched"] > THREAD_TTL_S or _ignored(ch)
+        seen, touched = original["seen"], original["touched"]
+        if not remove:
+            try:
+                floor = max(seen, f"{time.time() - 7 * 86400:.6f}", key=float)
+                for m in slack.replies(ch, tts, oldest=floor):
+                    if float(m["ts"]) <= float(original["seen"]) or m["ts"] == tts:
+                        continue
+                    if slack.is_human(m):
+                        n += _event_from_msg(ch, m, "slack-thread", {"channel_kind": "thread"})
+                    seen, touched = max(seen, m["ts"], key=float), now()
+            except Exception as exc:
+                remove = any(s in str(exc) for s in ("thread_not_found", "channel_not_found"))
+                if not remove:
+                    log("ingest: replies failed", thread=key, err=str(exc)[:160])
+        with db.tx():
+            current = db.kv_get("threads", {})
+            entry = current.get(key)
+            if not entry:
                 continue
-            v["seen"] = max(v["seen"], m["ts"], key=float)
-            v["touched"] = now()
-            if slack.is_human(m):
-                n += _event_from_msg(ch, m, "slack-thread", {"channel_kind": "thread"})
-    # Written back merged with what the list became meanwhile. This pass read the list at its start; reading a thread,
-    # it finds the user's own reply and watch_thread marks the thread as one he takes part in (self_in). Saving the
-    # stale copy erased that mark, so the next replies in his own thread were not his, went to triage and opened new
-    # cases there (the mark only survived when the mention search happened to see his reply before this pass did).
-    with _threads_lock:
-        latest = db.kv_get("threads", {})
-        for k, v in keep.items():
-            cur = latest.get(k, {})
-            v["self_in"], v["self_root"] = v.get("self_in") or cur.get("self_in"), v.get("self_root") or cur.get("self_root")
-            v["seen"] = max(v["seen"], cur.get("seen", "0"), key=float)
-            v["touched"] = max(v["touched"], cur.get("touched", 0))
-        for k, v in latest.items():
-            if k not in threads:  # a thread first watched during this pass
-                keep[k] = v
-        db.kv_set("threads", keep)
+            if remove and entry == original:
+                del current[key]
+            else:
+                entry.update(seen=max(entry["seen"], seen, key=float), touched=max(entry["touched"], touched), polled=now())
+            db.kv_set("threads", current)
     return n
 
 
@@ -652,6 +667,7 @@ def search_mentions() -> int:
             if not ch or ch == CFG["self_dm_channel"]:
                 continue
             msg = {"ts": m["ts"], "user": m.get("user"), "text": m.get("text"), "attachments": m.get("attachments"),
+                   "files": m.get("files") or [], "bot_id": m.get("bot_id"), "subtype": m.get("subtype"),
                    "blocks": m.get("blocks"), "thread_ts": slack.thread_ts_from_permalink(m.get("permalink"))}
             extra = {"channel_kind": "mention", "channel_name": (m.get("channel") or {}).get("name")}
             if msg["user"] == SELF:
@@ -679,44 +695,69 @@ def search_mentions() -> int:
 
 
 # ---- GitHub -----------------------------------------------------------------
+def github_searches():
+    """Independent read-only searches. A failed search never substitutes an empty result."""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import freshness
+    me = CFG["self_github"]
+    floor = time.strftime("%Y-%m-%d", time.gmtime(now() - freshness.WEEK))
+    requests = []
+    for repo in CFG["repos"]:
+        requests.append((repo, "own", f"is:open author:{me}", 50))
+        requests.append((repo, "requested", f"is:open review-requested:{me} updated:>={floor}", 30))
+        requests.extend((repo, handle, f"is:open author:{handle} updated:>={floor}", 30)
+                        for handle in CFG.get("github_team_handles", []))
+
+    def search(request):
+        repo, kind, query, limit = request
+        try:
+            return (repo, kind), gh.pr_list(repo, query, limit=limit)
+        except Exception as exc:
+            log("ingest: GitHub search failed", repo=repo, kind=kind, err=str(exc)[:150])
+            return (repo, kind), None
+
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="github-intake") as pool:
+        return dict(pool.map(search, requests))
+
+
 def poll_github() -> dict:
     """Snapshot own open PRs (babysit input) and open REVIEW items for squad PRs."""
     stats = {"own": 0, "reviews": 0}
-    me = CFG["self_github"]
+    from . import freshness, pr_activity
+    snapshots = github_searches()
     for repo in CFG["repos"]:
+        own = snapshots[(repo, "own")]
+        candidates = {p["number"]: p for (r, _), found in snapshots.items() if r == repo for p in (found or [])}
         try:
-            own = gh.pr_list(repo, f"is:open author:{me}")
-        except Exception as e:
-            log("ingest: gh own failed", repo=repo, err=str(e)[:200])
+            dates = pr_activity.qualify(repo, list(candidates.values()))
+        except Exception as exc:
+            log("ingest: GitHub activity unavailable", repo=repo, error=type(exc).__name__)
             continue
         open_nums = set()
-        for p in own:
+        for p in own or []:
             open_nums.add(p["number"])
+            if not freshness.recent(dates.get(p["number"], p.get("updatedAt"))):
+                db.x("UPDATE prs SET own=3,data=? WHERE repo=? AND number=?", json.dumps(p), repo, p["number"])
+                continue
             db.x("INSERT INTO prs(repo,number,data,head_sha,updated_at,own) VALUES(?,?,?,?,?,1) "
                  "ON CONFLICT(repo,number) DO UPDATE SET data=excluded.data, head_sha=excluded.head_sha, "
                  "updated_at=excluded.updated_at, own=1", repo, p["number"], json.dumps(p), p["headRefOid"], now())
             stats["own"] += 1
         for r in db.q("SELECT number FROM prs WHERE repo=? AND own=1", repo):
-            if r["number"] not in open_nums:
+            if own is not None and r["number"] not in open_nums:
                 db.x("UPDATE prs SET own=2 WHERE repo=? AND number=?", repo, r["number"])  # closed/merged
-        # A review request for the user is a REVIEW case whatever the author and even on a draft (the author
-        # asked him by name, e.g. cometa#2351). Roster authors are covered too, but their drafts are not asks.
-        handles = CFG.get("github_team_handles", [])
-        searches = [(f"is:open review-requested:{me}", True)] + [(f"is:open author:{h}", False) for h in handles]
+        # A direct review request is a REVIEW case whatever the author and even on a draft (the author asked by name). Roster authors are covered too, but their drafts are not asks.
         seen = set()
-        for s, requested in searches:
-            try:
-                found = gh.pr_list(repo, s, limit=30)
-            except Exception as e:
-                log("ingest: gh review search failed", repo=repo, search=s, err=str(e)[:200])
-                continue
+        for label in ["requested", *CFG.get("github_team_handles", [])]:
+            requested = label == "requested"
+            found = snapshots.get((repo, label)) or []
             for p in found:
                 # a hold marker in the title is a draft too
                 draft = p.get("isDraft") or merge_order.HOLD.search(p.get("title") or "")
-                if p["number"] in seen or (draft and not requested):
+                if p["number"] in seen or (draft and not requested) or not freshness.recent(dates.get(p["number"])):
                     continue
                 seen.add(p["number"])
-                stats["reviews"] += _maybe_review_item(repo, p, requested=requested)
+                stats["reviews"] += _maybe_review_item(repo, p, requested=requested, activity=dates[p["number"]])
     try:
         stats["reviews"] += pr_channel_reviews()
     except Exception as e:
@@ -728,7 +769,7 @@ _PR_LINK = re.compile(r"github\.com/[\w.-]+/([\w.-]+)/pull/(\d+)")
 PR_CHANNEL_EVERY = 600
 
 
-def pr_channel_reviews(days: int = 14) -> int:
+def pr_channel_reviews(days: int = 7) -> int:
     """Every PR posted in the PR channel is a review case. Before, a review came only from a request to him by name or an
     author on the roster, so a teammate off the roster posting there (Nano's schools#1085, a teammate's cometa#2805) was
     never reviewed. A post in the channel asks the squad to review it, so it counts as a request. One channel read per
@@ -742,15 +783,17 @@ def pr_channel_reviews(days: int = 14) -> int:
         if m.get("user") == SELF or m.get("bot_id") or (m.get("thread_ts") and m.get("thread_ts") != m["ts"]):
             continue  # his own PRs are his to deliver; thread replies discuss a PR already posted
         for repo, n in _PR_LINK.findall(m.get("text") or ""):
-            if repo in CFG["repos"] and (repo, int(n)) not in links:
-                links.append((repo, int(n)))
+            if repo in CFG["repos"]:
+                links.append((repo, int(n), m["ts"]))
     made = 0
-    for repo, n in links:
-        if db.open_item_for_thread(f"review:{repo}#{n}"):
+    for repo, n, stamp in links:
+        current = db.open_item_for_thread(f"review:{repo}#{n}")
+        if current:
+            _record_review_request(current, stamp)
             continue
         k = f"pr_channel_pr:{repo}#{n}"
         st = db.kv_get(k) or {}
-        if st.get("state") in ("MERGED", "CLOSED") or now() - st.get("at", 0) < 1800:
+        if st.get("state") == "MERGED" or now() - st.get("at", 0) < 1800:
             continue
         try:
             pr = gh.pr_view(repo, n)
@@ -759,28 +802,36 @@ def pr_channel_reviews(days: int = 14) -> int:
             continue
         db.kv_set(k, {"state": pr["state"], "at": now()})
         if pr["state"] == "OPEN":
-            made += _maybe_review_item(repo, pr, requested=True, asked_now=True)
+            made += _maybe_review_item(repo, pr, requested=True, asked_now=True, requested_at=stamp)
     return made
 
 
-def _maybe_review_item(repo: str, p: dict, requested: bool = False, asked_now: bool = False) -> int:
+def _record_review_request(current, stamp):
+    previous = freshness.timestamp(current["data"].get("review_request_ts"))
+    if not current["data"].get("review_requested") or freshness.timestamp(stamp) > previous:
+        db.update_item(current["id"], data={"review_requested": True, "review_request_ts": stamp or previous}, next_run_in=0)
+
+
+def _maybe_review_item(repo: str, p: dict, requested: bool = False, asked_now: bool = False, activity=None, requested_at=None) -> int:
     """`asked_now`: someone posted it for review inside the intake window (the PR channel), so the request is current
     however long the pull request itself sat untouched."""
     key = f"review:{repo}#{p['number']}"
-    if db.open_item_for_thread(key) or gh.bot_author(p.get("author")):
+    current = db.open_item_for_thread(key)
+    if current and requested:
+        _record_review_request(current, requested_at)
+    if current or gh.bot_author(p.get("author")):
         return 0  # a bot PR is never reviewed: no case to drop again at each new head
     from .reviews import is_spec
     if is_spec(p.get("title") or ""):
         return 0  # a spec is never reviewed (reviews.SPEC_TITLE); one that says so only in its body drops at prepare
-    last = db.q1("SELECT data FROM items WHERE thread_key=? ORDER BY id DESC LIMIT 1", key)
-    if last and json.loads(last["data"]).get("head_sha") == p["headRefOid"]:
+    last = db.q1("SELECT status, data FROM items WHERE thread_key=? ORDER BY id DESC LIMIT 1", key)
+    if last and not (asked_now and last["status"] == "expired") and json.loads(last["data"]).get("head_sha") == p["headRefOid"]:
         return 0  # already reviewed this exact head
-    age_days = (time.time() - time.mktime(time.strptime(p["updatedAt"][:19], "%Y-%m-%dT%H:%M:%S"))) / 86400
-    if age_days > 14 or (not asked_now and site.backlog(p.get("updatedAt"))):
+    if not asked_now and site.backlog(activity if activity is not None else p.get("updatedAt")):
         return 0  # the second: found by a search, and untouched since before this install started (site.intake_since)
     db.create_item("REVIEW", "review_prepare", f"review {repo}#{p['number']}: {p['title'][:80]}", key,
                    repo=repo, pr=p["number"], urgency=2,
-                   data={"head_sha": p["headRefOid"], "author": (p.get("author") or {}).get("login"),
+                   data={"source_updated_at": activity if activity is not None else p["updatedAt"], "review_request_ts": requested_at or 0, "head_sha": p["headRefOid"], "author": (p.get("author") or {}).get("login"),
                          "url": p.get("url"), "review_requested": requested, "draft": bool(p.get("isDraft"))})
     log("ingest: review item", repo=repo, pr=p["number"])
     return 1

@@ -2,6 +2,9 @@
 
   clea run                    run this install: its guard and its worker, restarted if they stop
   clea status                 mode, health, queue by status, budget, recent errors
+  clea spend [hours]          estimated cost and input, cache and output tokens by lane
+  clea decisions [case]       recent local decisions and their call records
+  clea telemetry [on|off]     consent to usage metrics for a configured tracing collector
   clea items [all]            open items (or all)
   clea item <id>              one item: data, transitions, calls
   clea step <id>              run the item's current stage now (foreground)
@@ -84,6 +87,20 @@ def main(argv: list[str]) -> None:
     cmd, rest = argv[0], argv[1:]
     if cmd == "status":
         _status()
+    elif cmd == "spend":
+        from . import audit
+        hours = int(rest[0]) if rest else 24
+        print(json.dumps(audit.spend(max(1, hours)), indent=2))
+    elif cmd == "decisions":
+        from . import audit
+        print(json.dumps(audit.recent(item=int(rest[0]) if rest else None), indent=2))
+    elif cmd == "telemetry":
+        from . import trace
+        if rest:
+            if rest not in (["on"], ["off"]):
+                raise SystemExit("clea telemetry [on|off]")
+            db.kv_set("improvement_telemetry", rest == ["on"])
+        print("on" if trace.enabled() else "off")
     elif cmd == "incidents":
         from . import incidents
         for i in incidents.collect():

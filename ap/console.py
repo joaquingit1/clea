@@ -78,6 +78,10 @@ KIND = {"TASK": "Bug", "INCIDENT": site.t("Incident", "Incidente"), "IDEA": "Ide
         "OPEN_LOOP": site.t("Promise", "Promesa")}
 
 
+def _working(it: dict) -> bool:
+    return bool(it["status"] in ACTIVE and it.get("claimed_by") and (it.get("claimed_at") or 0) >= now() - 900)
+
+
 def _phase(it: dict, has_ask: bool, cache: dict | None = None) -> str:
     """you / running / waiting (on others or on CI) / done / closed, from stale.what_it_needs: the same truth the
     digest and the DM chat use, verified against the PR states, not the stored status alone."""
@@ -97,7 +101,7 @@ def _phase(it: dict, has_ask: bool, cache: dict | None = None) -> str:
         return "you"
     if bucket == "review":
         return "waiting"
-    return "running" if s in ACTIVE else "waiting"
+    return "running" if _working(it) else "waiting"
 
 
 def _plain(text: str) -> str:
@@ -282,8 +286,8 @@ def thread_summary(it: dict, asks: dict, cache: dict | None = None, prmap: dict 
     if nxt and nxt["who"] == "you":
         phase = "you"
     elif phase == "you":  # 'you' only with something he can do: otherwise who it really waits on
-        phase = "running" if it["status"] in ACTIVE else "waiting"
-    return {"id": it["id"], "kind": KIND.get(it["kind"], it["kind"]), "status": it["status"], "stage": STAGE.get(it["status"], it["status"]),
+        phase = "running" if _working(it) else "waiting"
+    return {"id": it["id"], "kind": KIND.get(it["kind"], it["kind"]), "status": it["status"], "stage": (site.t("Queued", "En cola") if phase == "waiting" and it["status"] in ACTIVE else STAGE.get(it["status"], it["status"])),
             "phase": phase, "headline": _name(it), "origin": _origin(it), "ticket": d.get("jira"),
             "need": _need_line(nxt), "next": nxt,
             "last": note, "updated": it["updated_at"] or at,
@@ -749,8 +753,12 @@ def _health() -> dict:
     except Exception:
         wrong = None
     pu = db.kv_get("claude_paused_until", 0) or 0
+    try:
+        beat = json.loads((VAR / "health.json").read_text()).get("at")
+    except (ValueError, OSError):
+        beat = None
     return {"rev": h.get("rev"), "paused_until": pu if pu > now() else None, "wrong_account": wrong, "stopped": claude.stopped(),
-            "worker_beat": db.kv_get("worker_beat") or db.kv_get("hot_loaded_at")}
+            "worker_beat": beat or db.kv_get("worker_beat")}
 
 
 def activity(limit: int = 80) -> list[dict]:
@@ -1380,6 +1388,10 @@ class _H(http.server.BaseHTTPRequestHandler):
         try:
             if path == "/api/board":
                 return self._json(mod.snapshot()["board"])
+            description = re.fullmatch(r"/api/pr/([\w.-]+)/(\d+)/context", path)
+            if description:
+                from . import pr_context
+                return self._json(pr_context.read(description[1], int(description[2])))
             if path == "/api/threads":
                 return self._json(mod.snapshot()["threads"])
             if path == "/api/activity":

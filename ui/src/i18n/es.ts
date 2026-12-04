@@ -78,7 +78,7 @@ export const es: Messages = {
   "sidebar.reviews": "Reviews para mandar · {n}",
   "sidebar.messages": "Mensajes y decisiones",
   "sidebar.nothing": "Nada por ahora.",
-  "sidebar.inProgress": "En curso · {n}",
+  "sidebar.inProgress": "En espera · {n}",
   "sidebar.inProgressHint": "esperan CI, un deploy o a alguien del equipo",
   "sidebar.today": "Hoy · {n}",
   "sidebar.yesterday": "Ayer · {n}",
@@ -252,6 +252,9 @@ export const es: Messages = {
   // one PR
   "pr.gone": "{pr} ya no está entre tus PRs abiertos (¿se mergeó o se cerró?).",
   "pr.backHome": "Volver al inicio",
+  "pr.references": "Referencias del PR",
+  "pr.slackThread": "Hilo de Slack",
+  "pr.linkedIssue": "Issue vinculado",
   "pr.readyShort": "listo para mergear",
   "pr.ready": "Listo para mergear",
   "pr.readyBot": "Listo, solo con CodeRabbit",
