@@ -43,8 +43,8 @@ def _tilde(p: Path) -> str:
 # the container-test runner of this engine; the first install also accepts the one in its fixed location, which its
 # prompts and its sessions' permissions name
 _DTESTS = [CODE / "bin" / "ap-dtest"] + ([V1 / "v2" / "bin" / "ap-dtest"] if site.internal() else [])
-DTEST = _tilde(_DTESTS[0])
-_DTEST_RE = "|".join(dict.fromkeys(re.escape(form) for p in _DTESTS for form in (_tilde(p), str(p))))
+DTEST = shlex.quote(str(_DTESTS[0])) if " " in str(_DTESTS[0]) else _tilde(_DTESTS[0])
+_DTEST_RE = "|".join(dict.fromkeys(re.escape(form) for p in _DTESTS for form in (_tilde(p), str(p), shlex.quote(str(p)))))
 # a test runner and nothing chained after it (no shell runs it, but a `;` there means the command is not what it says).
 # Past the first install's own forms: the runners a repo of any other install uses for one test file or name
 CMD_OK = re.compile(rf"^(?!.*(?:;|&&|\|\||`|\$\())(?:(?:{_DTEST_RE}) \S+"
@@ -84,6 +84,66 @@ def rev() -> str:
     import hashlib
     here = Path(__file__).parent
     return hashlib.sha1((here / "repro.py").read_bytes() + (here / "dtest.py").read_bytes()).hexdigest()[:12]
+
+
+# Older records only have a free-text explanation. Require the saved scoped command as well
+# so an evidence-only block cannot be mistaken for a newly available test runner.
+RUNNER_MISSING = re.compile(
+    r"(?:runner|ap-dtest|test harness).{0,80}(?:does not support|unsupported|not support|only supports?|unavailable|missing)"
+    r"|(?:no|missing|unsupported) (?:scoped )?(?:test )?runner|(?:no soporta|solo soporta|falta el runner)", re.I | re.S)
+
+
+def _runner_block(rec):
+    return rec.get("blocker") == "test_runner" or bool(RUNNER_MISSING.search(str(rec.get("question") or rec.get("why") or "")))
+
+
+def _retry_runner(it, rec):
+    from . import dtest, freshness
+    repo = rec.get("repo")
+    if not repo or repo not in CFG["repos"] or not _runner_block(rec):
+        return False
+    try:
+        args = shlex.split(rec.get("command") or "")
+    except ValueError:
+        return False
+    files = rec.get("test_files") or []
+    if not files or not all(isinstance(f, str) and not Path(f).is_absolute() and ".." not in Path(f).parts for f in files):
+        return False
+    if len(args) < 4 or Path(args[0]).expanduser() not in _DTESTS or args[1:] != [repo, rec.get("wt"), *files]:
+        return False
+    if not dtest.recipe(repo) or not freshness.recent(freshness.source_time(it)):
+        return False
+    with db.tx():
+        case = db.item(it["id"])
+        if not case or case["status"] not in ("plan", "blocked") or case["data"].get("repro_runner_retry") == repo:
+            return False
+        if case["status"] == "blocked" and not _current_repro_block(case):
+            return False
+        # The old request to contact someone about this block is now obsolete. Other approvals keep their own lifecycle.
+        db.x("""UPDATE artifacts SET outcome='superseded', outcome_at=? WHERE item_id=? AND kind='approval' AND outcome IS NULL
+                AND json_extract(content,'$.payload.which')='escalation' AND json_extract(content,'$.revise_status')='blocked'""",
+             now(), case["id"])
+        pending = db.q1("SELECT 1 FROM artifacts WHERE item_id=? AND kind='approval' AND outcome IS NULL LIMIT 1", case["id"])
+        db.update_item(case["id"], status="plan", attempts=0, last_error=None, next_run_at=0,
+                       note=site.t("The test runner is available. Resuming reproduction.", "El ejecutor de pruebas ya está disponible. Retomo la reproducción."), data={"repro": rec, "repro_runner_retry": repo,
+                            "repro_blocker": None, "blocked_reason": None, "blocked_stage": None, "needs_you": bool(pending)})
+    return True
+
+
+def _current_repro_block(it):
+    reason = it["data"].get("blocked_reason") or ""
+    return bool(re.match(r"(could not reproduce it|no pude reproducirlo):", reason, re.I))
+
+
+def recover_runner_blocks():
+    resumed = 0
+    for row in db.q("""SELECT id FROM items WHERE status='blocked'
+                       AND json_extract(data,'$.repro.verdict')='cannot_reproduce'
+                       AND json_extract(data,'$.repro_runner_retry') IS NULL"""):
+        it = db.item(row["id"])
+        if it and _current_repro_block(it):
+            resumed += _retry_runner(it, it["data"]["repro"])
+    return resumed
 
 
 def needed(it: dict) -> bool:
@@ -129,25 +189,23 @@ You are in a fresh worktree of {repo} ({wt}, branch {branch}). Your only job is 
      "command": "{command_hint}",{dir_field}
      "expected_failure": "the assertion/error line that shows the reported symptom",
      "evidence": "what you checked and saw (numbers, ids, outputs)",
+     "blocker": "test_runner | missing_evidence | other (for cannot_reproduce only)",
      "question": "for cannot_reproduce: the precise question and who can answer it",
      "why": "one paragraph"}}
 """
 
 
 def _prompt(repo: str, wt: Path, **fields) -> str:
-    """PROMPT with what the install decides: how its tests run (the first install: its container recipe, said only
-    where some repo has one, and its frontend's vitest; any other: the repo's own test commands, from its config or its
-    files) and what a ticket key looks like."""
+    """Describe only test commands available for the selected repo."""
     from . import dtest
-    backends = "/".join(r for r, c in CFG["repos"].items() if c.get("layer") == "backend")
-    container = (f"   {backends[:1].upper()}{backends[1:]} tests run in the container: `{DTEST} {repo} {wt} <test file>`.\n"
-                 if backends and any(dtest.recipe(r) for r in CFG["repos"]) else "")
-    first = f"{container}   Frontend tests: `pnpm --filter <app> exec vitest run <file>` from the frontend/ folder."
-    how = site.own(first, "") or _own_runners_note(repo, wt)
+    commands = []
+    if dtest.recipe(repo):
+        commands.append(f"   Run scoped container tests with `{DTEST} {shlex.quote(repo)} {shlex.quote(str(wt))} <test file>`.")
+    if site.internal() and (wt / "frontend").is_dir():
+        commands.append("   Run frontend tests with `pnpm --filter <app> exec vitest run <file>` from the frontend/ folder.")
+    how = "\n".join(commands) or _own_runners_note(repo, wt)
     return PROMPT.format(repo=repo, wt=wt, how_tests=how, ticket=site.ticket_prefix(),
-                         command_hint=site.own("the exact command that runs ONLY the reproduction (one of the two forms above)",
-                                               "the exact command that runs ONLY the reproduction with this repo's test runner, "
-                                               "no shell operators"),
+                         command_hint="the exact command that runs only the reproduction with this repo's test runner, no shell operators",
                          dir_field=site.own("", '\n     "dir": "the folder the command runs from, relative to the repo root '
                                                 '(empty for the root)",'), **fields)
 
@@ -186,6 +244,10 @@ def _session(it: dict, rounds: int) -> tuple[Path, dict | None]:
     prompt = _prompt(repo, wt, id=it["id"], title=it["title"],
                      problem=((d.get("dossier") or {}).get("problem") or d.get("text") or "")[:3000],
                      dossier=item_dir(it["id"]) / "dossier.json", context=_context(it), branch=branch)
+    if d.get("repro_runner_retry") == repo:
+        prompt += ("\nThe scoped test runner is available now. Continue in this same worktree. Inspect the existing test "
+                   "and its Git status first. Run it and preserve it if it reproduces the reported behavior. "
+                   "Distinguish the mechanism reproduced by a fixture from evidence that a production record followed it.")
     if feedback:
         prompt += f"\n\nYOUR PREVIOUS REPRODUCTION WAS NOT ACCEPTED: {feedback}\nFix exactly that."
     from .tasks import _later_messages
@@ -216,11 +278,13 @@ def _session(it: dict, rounds: int) -> tuple[Path, dict | None]:
                          f"🚫 No se reproduce, no construyo nada.\n{str(r.get('evidence') or r.get('why'))[:600]}"))
         return wt, None
     if r.get("verdict") == "cannot_reproduce":
-        db.update_item(it["id"], status="blocked", data={"repro": rec, "blocked_reason": site.t(
-                       f"could not reproduce it: {str(r.get('question') or r.get('why'))[:900]}",
-                       f"no pude reproducirlo: {str(r.get('question') or r.get('why'))[:900]}")})
-        _tell(it, site.t(f"❓ I could not reproduce it yet: {str(r.get('question') or r.get('why'))[:500]}",
-                         f"❓ No lo pude reproducir todavía: {str(r.get('question') or r.get('why'))[:500]}"))
+        if _retry_runner(it, rec):
+            return wt, None
+        reason = site.t("could not reproduce it: a check is still pending. See technical details.",
+                        "no pude reproducirlo: falta completar una comprobación. Ver detalle técnico.")
+        db.update_item(it["id"], status="blocked", data={"repro": rec, "blocked_reason": reason,
+                       "repro_blocker": "test_runner" if _runner_block(rec) else None})
+        _tell(it, reason)
         return wt, None
     return wt, rec
 
@@ -631,7 +695,7 @@ def backfill_pr(repo: str, n: int, case_id: int | None = None, rounds: int = 2) 
             r = {"verdict": "invalid", "why": "the session wrote no AP_REPRO.json"}
         (wt / "AP_REPRO.json").unlink(missing_ok=True)
         rec = {"repo": repo, "branch": branch, "wt": str(wt), "base": base, "at": now(), **{k: r.get(k) for k in
-               ("verdict", "kind", "test_files", "command", "expected_failure", "evidence", "question", "why")}}
+               ("verdict", "kind", "test_files", "command", "expected_failure", "evidence", "question", "why", "blocker")}}
         if r.get("verdict") != "reproduced" or r.get("kind") == "observed":
             if r.get("verdict") == "reproduced":
                 rec["verdict"] = "observed"

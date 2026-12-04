@@ -308,12 +308,12 @@ if __name__ == "__main__":  # bin/ap-dtest <repo> <worktree> [changed files...]
     import json
     import sys
     repo, wt = sys.argv[1], Path(sys.argv[2]).resolve()
+    if not recipe(repo):
+        sys.exit(f"{repo}: no container-test recipe configured (repos.{repo}.container_tests)")
     changed = sys.argv[3:]
     if not changed:
         from .gates import changed_files
         changed = changed_files(wt, repo)
-    if not recipe(repo):
-        sys.exit(f"{repo}: no container-test recipe configured (repos.{repo}.container_tests)")
     res = recipe(repo)[1](wt, changed)
     print(json.dumps(res, ensure_ascii=False, indent=1))
     sys.exit(0 if res["status"] in ("pass", "skip") else 1)

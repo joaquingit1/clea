@@ -322,6 +322,20 @@ def _pr_row(p: dict) -> dict:
     return {k: p.get(k) for k in ("label", "url", "repo", "number", "state", "why", "approval", "head", "title", "after", "ci", "threads")}
 
 
+def _repro_blocker(it: dict) -> str:
+    d = it["data"]
+    reason = d.get("blocked_reason") or ""
+    # Stored reasons use the language of the install at the time the attempt ran.
+    if it["status"] != "blocked" or not re.match(
+        r"(?:could not reproduce it|the reproduction was not proven|no pude reproducirlo|la reproducción no quedó demostrada):", reason
+    ):
+        return ""
+    repro = d.get("repro") or {}
+    if repro.get("verdict") == "cannot_reproduce":
+        return str(repro.get("question") or repro.get("why") or reason)
+    return reason
+
+
 def _next(it: dict, asks: list, prmap: dict, cache: dict | None = None, detail: bool = False) -> dict | None:
     """What happens next on the case and who has to move: you (with the actions he can take), others, or Clea. Every
     case that needs him says what for and offers something to press.
@@ -341,8 +355,17 @@ def _next(it: dict, asks: list, prmap: dict, cache: dict | None = None, detail: 
     if asks:
         return {"who": "you", "kind": "ask", "title": asks[0]["what"], "detail": "", "actions": [], "prs": merge}
     if s == "blocked":
-        return {"who": "you", "kind": "blocked", "title": site.t("It got stuck and will not go on by itself", "Se trabó y no sigue sola"),
-                "detail": _plain(re.sub(r"/Users/\S+", site.t("that folder", "esa carpeta"), d.get("blocked_reason") or ""))[:700],
+        if _repro_blocker(it):
+            title = site.t("The problem still needs to be reproduced", "Falta reproducir el problema")
+            detail_text = site.t("Check Technical detail for the diagnostic. You can retry with instructions.",
+                                 "Podés revisar qué pasó en Detalle técnico y reintentar con indicaciones.")
+            if d.get("repro_blocker") == "test_runner":
+                detail_text = site.t("The test runner could not run the reproduction. See Technical detail for the diagnostic.",
+                                     "El ejecutor de pruebas no pudo correr la reproducción. Podés revisar el diagnóstico en Detalle técnico.")
+        else:
+            title = site.t("It got stuck and will not go on by itself", "Se trabó y no sigue sola")
+            detail_text = _plain(re.sub(r"/Users/\S+", site.t("that folder", "esa carpeta"), d.get("blocked_reason") or ""))[:700]
+        return {"who": "you", "kind": "blocked", "title": title, "detail": detail_text,
                 "actions": ["retry", "retry_with", "reply", "drop"], "prs": merge}
     need = (d.get("card_need") or "").strip()
     if s == "awaiting_human" and need and it["kind"] != "REVIEW":
@@ -466,6 +489,12 @@ def thread(item_id: int) -> dict | None:
             "recommendation": ds.get("recommendation") or ""}
     if not d.get("card_analysis") and any(tech.values()) and not d.get("explain_tried"):
         _explain_later(it)
+    detail = _reword(d, (d.get("detail_pending") or "")[:6000])
+    rendered_report = _reword(d, (d.get("report_text") or "")[-6000:])
+    blocker = _repro_blocker(it)
+    if blocker:
+        heading = site.t("Reproduction diagnostic", "Diagnóstico de reproducción")
+        detail = "\n\n".join(filter(None, (detail or rendered_report, f"### {heading}\n\n{blocker}")))
     return {**base,
             "bullets": d.get("card_bullets") or _bullets(d.get("report_text") or ""),
             "analysis": d.get("card_analysis") or "",
@@ -476,8 +505,7 @@ def thread(item_id: int) -> dict | None:
             "technical": tech if any(tech.values()) else None,
             "source": {"text": (d.get("text") or "")[:3000], "channel": d.get("channel"),
                        "link": _permalink(d), "author": _author(d.get("author"))},
-            "report": _reword(d, (d.get("report_text") or "")[-6000:]),
-            "detail": _reword(d, (d.get("detail_pending") or "")[:6000]),
+            "report": rendered_report, "detail": detail,
             "asks": asks.get(item_id, []),
             "repro": {"verdict": rep.get("verdict"), "files": rep.get("test_files") or [], "failure": rep.get("expected_failure"),
                       "green": bool(rep.get("green_at"))} if rep else None,
