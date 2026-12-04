@@ -305,3 +305,26 @@ def test_backfill_only_classifies_changed_input(monkeypatch):
     backfill.slack_sweep()
     backfill.slack_sweep()
     assert classify.call_count == 2 and db.kv_get("backfill_slack_through")
+
+
+def test_long_diff_lines_keep_position_and_have_a_hard_size_limit():
+    from ap import finders
+    header = b"diff --git a/file.txt b/file.txt\n@@ -5,1 +42,2 @@\n"
+    pieces = finders._review_slices(header + b"+" + b"z" * 140000 + b"\n+end\n")
+    assert max(map(len, pieces)) <= 32000
+    assert sum(p.count(b"z") for p in pieces) == 140000
+    assert all(b"@@ new-file line 42" in p for p in pieces[1:])
+
+
+def test_missing_pr_cannot_hold_independent_work_on_resume(monkeypatch, tmp_path):
+    from ap import hot, pr_activity
+    monkeypatch.setitem(core.CFG, "repos", {"service": {}})
+    flag = tmp_path / "PAUSED"
+    flag.touch()
+    monkeypatch.setattr(hot, "PAUSE_FILE", flag)
+    iid = db.create_item("REVIEW", "review_prepare", "Review accounting update", "review:service#8", repo="service", pr=8)
+    other = db.create_item("REPLY", "reply_draft", "Checkout issue", "slack:CFAKE:8")
+    monkeypatch.setattr(pr_activity, "_read", Mock(side_effect=ConnectionError()))
+    hot.resume()
+    assert not flag.exists() and db.item(iid)["next_run_at"] > core.now()
+    assert db.item(other)["status"] == "reply_draft"

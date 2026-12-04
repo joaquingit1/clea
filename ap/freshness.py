@@ -31,6 +31,17 @@ def source_time(it, include_parent=True):
     stamps = [timestamp(d.get(k)) for k in ("ts", "last_ts", "source_updated_at", "review_request_ts", "promise_ts")]
     stamps.extend(timestamp(u.get("ts")) for u in d.get("updates") or [] if isinstance(u, dict))
     if it.get("repo") and it.get("pr"):
+        key = f"pr_date_retry:{it['repo']}#{it['pr']}"
+        retry = db.kv_get(key)
+        if retry:
+            if retry > now():
+                raise SourceUnavailable("GitHub activity unavailable")
+            from . import pr_activity
+            db.kv_set(key, now() + 900)
+            try:
+                pr_activity.qualify(it["repo"], [{"number": it["pr"]}])
+            except Exception as exc:
+                raise SourceUnavailable("GitHub activity unavailable") from exc
         activity = db.kv_get(f"pr_activity:{it['repo']}#{it['pr']}")
         if activity is not None:
             # GitHub's updatedAt includes our own bot review commands and base synchronizations.
@@ -133,7 +144,12 @@ def refresh_pr_dates():
     for repo in CFG["repos"]:
         numbers = [r["n"] for r in db.q(f"SELECT DISTINCT pr n FROM items WHERE repo=? AND pr>0 AND status NOT IN {db.TERMINAL} "
                                           "UNION SELECT number n FROM prs WHERE repo=? AND own=1", repo, repo)]
-        dates = pr_activity.qualify(repo, [{"number": n} for n in numbers])
+        try:
+            dates = pr_activity.qualify(repo, [{"number": n} for n in numbers])
+        except Exception:
+            for n in numbers:
+                db.kv_set(f"pr_date_retry:{repo}#{n}", now() + 900)
+            continue
         for n, activity in dates.items():
             if not recent(activity):
                 db.x("UPDATE prs SET own=3 WHERE repo=? AND number=? AND own=1", repo, n)

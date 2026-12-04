@@ -38,18 +38,43 @@ SCHEMA = {"type": "object", "required": ["findings"], "properties": {"findings":
 
 def _review_slices(patch: bytes, target=32000):
     """Keep file identity when splitting a large correctness pass. Preserve every changed line."""
-    groups, parts, size, file_header = [], [], 0, b""
+    groups, buffer = [], bytearray()
+    header, new_line = b"", None
+
+    def flush(continuation=False):
+        if buffer:
+            groups.append(bytes(buffer))
+            buffer.clear()
+        buffer.extend(header)
+        if new_line is not None:
+            marker = b" (continued line)" if continuation else b""
+            buffer.extend(b"@@ new-file line " + str(new_line).encode() + marker + b" @@\n")
+
     for line in patch.splitlines(keepends=True):
-        if parts and size + len(line) > target:
-            groups.append(b"".join(parts))
-            parts = [file_header] if file_header and not line.startswith(b"diff --git ") else []
-            size = sum(map(len, parts))
-        if line.startswith(b"diff --git "):
-            file_header = line
-        parts.append(line)
-        size += len(line)
-    if parts:
-        groups.append(b"".join(parts))
+        file_start = line.startswith(b"diff --git ")
+        if file_start:
+            header, new_line = line[:target // 4].rstrip(b"\n") + b"\n", None
+        elif line.startswith(b"@@ "):
+            match = re.match(rb"@@ -\d+(?:,\d+)? \+(\d+)", line)
+            new_line = int(match[1]) if match else None
+
+        if buffer and len(buffer) + len(line) > target:
+            if file_start:
+                groups.append(bytes(buffer))
+                buffer.clear()
+            else:
+                flush()
+        remaining = memoryview(line)
+        while remaining:
+            count = min(target - len(buffer), len(remaining))
+            buffer.extend(remaining[:count])
+            remaining = remaining[count:]
+            if remaining:
+                flush(continuation=True)
+        if new_line is not None and line[:1] in (b"+", b" "):
+            new_line += 1
+    if buffer:
+        groups.append(bytes(buffer))
     return groups
 
 

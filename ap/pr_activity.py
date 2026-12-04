@@ -115,6 +115,7 @@ def qualify(repo, pulls):
     """One cached, authoritative date per PR. A GitHub updatedAt change invalidates the cache."""
     # Resume has only case numbers. Read version stamps first so a warm cache never expands old histories.
     unknown = sorted({p["number"] for p in pulls if not p.get("updatedAt")})
+    unavailable = []
     if unknown:
         pulls = [p for p in pulls if p.get("updatedAt")]
         for start in range(0, len(unknown), 30):
@@ -123,7 +124,8 @@ def qualify(repo, pulls):
             for n in batch:
                 stamp = versions[f"p{n}"]
                 if stamp is None:
-                    raise RuntimeError(f"GitHub PR metadata unavailable for {repo}#{n}")
+                    unavailable.append(n)
+                    continue
                 pulls.append({"number": n, **stamp})
     result, missing = {}, []
     for p in pulls:
@@ -147,4 +149,11 @@ def qualify(repo, pulls):
             result[n] = _activity(repo, n, p) if p else 0
             db.kv_set(f"pr_activity:{repo}#{n}", {"version": ACTIVITY_VERSION, "remote": p and p["updatedAt"], "activity": result[n],
                                                     "provisional": freshness.recent(result[n])})
+    for n in unavailable:
+        db.kv_set(f"pr_activity:{repo}#{n}", {"version": ACTIVITY_VERSION, "remote": None, "activity": 1})
+        result[n] = 1
+    for n in result:
+        key = f"pr_date_retry:{repo}#{n}"
+        if db.kv_get(key):
+            db.kv_set(key, 0)
     return result
