@@ -189,6 +189,9 @@ def _decide(it: dict, lead: str = "") -> dict:
 def reply_draft(it: dict) -> None:
     """One Opus pass: decide, gather, draft, report. Runs in the quick pool so it never waits
     behind a build or the free-model queue (v1's reply lane ran on Opus for the same reason)."""
+    if it["data"].get("social_reply"):
+        from . import social
+        return social.revise(it)
     d = it["data"]
     child = db.item(d["child"]) if d.get("child") else None
     if _not_ours(it, child):

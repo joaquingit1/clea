@@ -162,8 +162,11 @@ def rules_pack(lane: str) -> str:
     db.touch_rules(names)
     for name in names:
         f = RULES_DIR / f"{name}.md"
-        if f.exists() and f.read_text().strip():
-            out.append(f.read_text().strip())
+        from . import user_rules
+        if content := user_rules.legacy_pack(name, f):
+            out.append(content)
+    if custom := user_rules.pack(lane):
+        out.append(custom)
     return "\n".join(out)
 
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 
-from . import context, db, muse, site, slack
+from . import review_scope, context, db, muse, site, slack
 from .core import CFG, HOME, log, now
 
 CLASSES = ["TASK", "REVIEW", "REPLY", "INCIDENT", "OPEN_LOOP", "IDEA", "INFO", "IGNORE"]
@@ -56,6 +56,8 @@ def team_review(ev, repo: str, n: int) -> tuple[bool, str]:
     """A review ask found only by the 'the team' word search is checked before it becomes a case. Squads review their members' PRs and what
     directly and specifically changes their domain: a roster author or a request to him by name passes at zero
     tokens; anything else asks Haiku 5.5. A failed check does not review (the ask was never aimed at him)."""
+    if not review_scope.allows(repo, n):
+        return False, "author body keyword"
     text = ev["text"] or ""
     tags = [f"<@{SELF}>"] + [f"<!subteam^{s}" for s in CFG.get("team_subteam_tags", [])]
     if ev["source"] != "slack-mention" or any(t in text for t in tags) or ev["user"] in TEAM or _academic_channel(ev["channel"] or ""):

@@ -283,9 +283,11 @@ class Sim:
     # ---- one scenario's clean slate ---------------------------------------------------------------------------------
     def reset(self, config: dict | None = None) -> "Sim":
         """A fresh workspace and an empty database; `config` is merged over the base install for this scenario."""
-        from ap import approvals, impact, slack
+        from ap import approvals, impact, slack, social, user_rules
+        social._ensure()
+        user_rules._ensure()
         for t in ("events", "items", "transitions", "artifacts", "signals", "calls", "budget", "kv", "prs", "merge_deps", "branches",
-                  "console_msgs", "rules", "decision_log", "model_usage", "scan_reservations"):
+                  "console_msgs", "workspace_rule_edits", "social_queue", "rules", "decision_log", "model_usage", "scan_reservations"):
             db.x(f"DELETE FROM {t}")
         cfg = base_config()
         if config:

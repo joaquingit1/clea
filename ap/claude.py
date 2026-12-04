@@ -149,8 +149,10 @@ def system_file(role: str, cwd: str | None = None) -> str:
     text += LOOKUPS
     pack = RULES / f"claude-{role}.md"
     db.touch_rules([f"claude-{role}"])
-    if pack.exists() and pack.read_text().strip():
-        text += f"\n\n## Learned rules (from {site.first_name()}'s past corrections; apply them)\n" + pack.read_text()
+    from . import user_rules
+    lane_rules = "\n".join(filter(None, (user_rules.legacy_pack(f"claude-{role}", pack), user_rules.pack(role))))
+    if lane_rules:
+        text += "\n\n## Learned rules (apply only when their condition matches this audience and output)\n" + lane_rules
     lessons = KNOWLEDGE / "lessons.md"
     if role in ("build", "fix", "self_verify", "critique") and lessons.exists():
         # causes and prevention rules from teammates' review findings on our PRs
@@ -400,6 +402,8 @@ def call_budget(role: str) -> float:
     """One call's dollar cap: '<role>:<caller lane>' first, then the role. A muse agent serves lanes of very different
     size under one role."""
     caps = CFG["claude"]["per_call_usd"]
+    if role == "social_reply":
+        return min(caps.get(role, 0.05), 0.05)
     caller = getattr(_pool_override, "caller", None)
     return caps.get(f"{role}:{caller}", caps.get(role, 2))
 
@@ -858,6 +862,12 @@ def lean(role: str, prompt: str, *, model: str = "opus", cwd: str, schema: dict 
          item_id: int | None = None, urgent: bool = False, timeout: int = 900) -> dict:
     if not can_spend(role, urgent):
         raise BudgetExhausted(role)
+    if role == "social_reply":
+        if providers.engine() != "claude" or providers.selected_id() in providers.KIMI:
+            raise ClaudeLimited("Haiku unavailable")
+        if time.time() < db.kv_get(f"model_limited:{providers.model_id('haiku')}", 0):
+            raise ClaudeLimited("Haiku unavailable")
+        return _lean_once(role, prompt, "haiku", cwd, schema, tools, add_dirs, item_id, timeout)
     for _ in range(3):
         m = pick(model)
         try:
@@ -867,13 +877,16 @@ def lean(role: str, prompt: str, *, model: str = "opus", cwd: str, schema: dict 
     raise ClaudeLimited(f"{role}: no model available")
 
 
-FAST_ROLES = ("chat_fast", "console_fast", "review_relevance", "scan")
+FAST_ROLES = ("social_reply", "formalize_rule", "chat_fast", "console_fast", "review_relevance", "scan")
 
 
 RESUMED = ("telemetry", "self_verify", "verify_done", "critique")  # long judgment sessions resume; short ones just rerun
 
 
 def _lean_once(role, prompt, model, cwd, schema, tools, add_dirs, item_id, timeout) -> dict:
+    from . import user_rules
+    if role in FAST_ROLES and role not in ("formalize_rule", "social_reply"):
+        prompt = user_rules.apply_to_prompt(role, prompt)
     fast = role in FAST_ROLES  # real-time chat: tiny system prompt, no settings/hooks, no session file (about 3 s)
     sysfile = _fast_file(role) if fast else system_file(role, cwd)
     if providers.engine() == "codex":
@@ -915,7 +928,7 @@ def _lean_once(role, prompt, model, cwd, schema, tools, add_dirs, item_id, timeo
     out = _invoke(args, role, item_id, cwd, timeout, env=env)
     if tools and not fast:
         note_files(item_id, out.get("session_id"), cwd)
-    if schema and out.get("structured_output") is None and out.get("subtype") == "error_max_budget_usd" \
+    if role != "social_reply" and schema and out.get("structured_output") is None and out.get("subtype") == "error_max_budget_usd" \
             and out.get("session_id") and not fast:
         # the cap cut the session before it answered, and everything it read was thrown away (10-11 13:11: a $1.56
         # patrol, 12 capped calls and $18 in 14 days): resume it once on a small budget for the answer it has
@@ -1130,6 +1143,8 @@ def orchestrator(prompt: str, *, cwd: str, schema: dict, session: str | None = N
     as bare 'chat' with no case, the thread-news decisions and escalations read as his own conversations."""
     if not can_spend("chat", True):
         raise BudgetExhausted("chat")
+    from . import user_rules
+    prompt = user_rules.apply_to_prompt("chat", prompt)
     # the first install thinks with its user's own Claude Code setup: the claude.ai connectors of the work account
     # (Slack, the company's data and docs) and the transcripts of the user's sessions. Any other install gets the
     # harness's own state, the repos, git and gh, read-only, and nothing of the user's personal setup

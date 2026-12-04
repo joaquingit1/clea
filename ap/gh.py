@@ -39,7 +39,7 @@ def pr_view(repo: str, n: int) -> dict:
 
 
 def review_target(repo: str, n: int) -> dict:
-    result = run(["gh", "pr", "view", str(n), "-R", site.slug(repo), "--json", "state,headRefOid,isDraft,reviewRequests"], timeout=30)
+    result = run(["gh", "pr", "view", str(n), "-R", site.slug(repo), "--json", "state,headRefOid,isDraft,reviewRequests,author,body"], timeout=30)
     if result.returncode:
         raise RuntimeError("GitHub review state is unavailable")
     return json.loads(result.stdout)
@@ -47,7 +47,7 @@ def review_target(repo: str, n: int) -> dict:
 
 def pr_list(repo: str, search: str, limit: int = 50) -> list[dict]:
     p = run(["gh", "pr", "list", "-R", site.slug(repo), "--search", search, "--limit", str(limit),
-             "--json", "number,title,author,headRefOid,isDraft,updatedAt,baseRefName,headRefName,url,createdAt"], timeout=120)
+             "--json", "number,title,author,body,headRefOid,isDraft,updatedAt,baseRefName,headRefName,url,createdAt"], timeout=120)
     if p.returncode != 0:
         raise RuntimeError(f"gh pr list {repo}: {p.stderr[-400:]}")
     return json.loads(p.stdout)

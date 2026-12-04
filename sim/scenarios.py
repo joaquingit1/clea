@@ -1164,6 +1164,7 @@ def billing_stop(s: Sim, ok: Checks):
     ok(not claude.stopped(), "choosing another way to reach a model ends the stop by itself")
 
 
+
 @scenario("console", "A reproduction blocker has a localized action and preserves its full diagnostic in the technical detail")
 def reproduction_blocker_card(s: Sim, ok: Checks):
     from unittest.mock import patch
@@ -1184,6 +1185,135 @@ def reproduction_blocker_card(s: Sim, ok: Checks):
         ok("test runner" in console.thread(case)["next"]["detail"], "a recorded runner failure identifies the missing step")
     db.update_item(case, data={"blocked_reason": "CI is still failing"})
     ok(console.thread(case)["next"]["detail"] == "CI is still failing", "an old reproduction cannot hide the current CI blocker")
+
+
+@scenario("console", "A Slack reply and its ticket-keyed case show the same badge without changing either case's tracker binding")
+def source_ticket_badges(s: Sim, ok: Checks):
+    from ap import console
+
+    root = s.world.post(OPS_CH, CARLA, "A receipt lost its total.")
+    source = {"channel": OPS_CH, "thread_ts": root, "ts": root, "explain_tried": True}
+    reply = db.create_item("REPLY", "awaiting_approval", "Receipt question", f"slack:{OPS_CH}:{root}",
+                           data={**source, "dossier": {"evidence": ["A different report cited ENG-98."]}})
+    # Legacy intake kept a separate demand record. It may already be closed or outside the current page.
+    demand = db.create_item("IDEA", "done", "Receipt request", "demand:eng-73", data=source)
+    db.create_item("IDEA", "done", "Unrelated request slug", "demand:merchants-123", data=source)
+    other = db.create_item("REPLY", "awaiting_approval", "A different thread", f"slack:{TEAM_CH}:{root}",
+                           data={**source, "channel": TEAM_CH})
+    detail = console.thread(reply)
+    rows = {r["id"]: r for r in console.threads(prmap={})}
+    ok(detail["ticket"] == rows[reply]["ticket"] == "ENG-73", "detail and list show the exact same-thread ticket")
+    ok(rows[demand]["ticket"] == "ENG-73", "the ticket-keyed case has its own badge")
+    ok(rows[other]["ticket"] is None, "matching timestamps in different channels are independent")
+    ok(not s.case(reply)["data"].get("jira"), "reading the badge never binds the reply to a tracker write")
+    db.create_item("IDEA", "done", "A second ticket on the same Slack thread", "demand:eng-74", data=source)
+    ok(console.thread(reply)["ticket"] is None, "a thread spanning two tickets has no inferred badge")
+    db.update_item(reply, data={"jira": "ENG-75"})
+    ok(console.thread(reply)["ticket"] == "ENG-75", "an explicitly bound ticket wins even in an ambiguous thread")
+
+
+@scenario("console", "An operator's standing correction is editable, scoped, and immediately used in subsequent drafts")
+def workspace_rules(s: Sim, ok: Checks):
+    from ap import user_rules
+
+    text = "Operations messages should omit code details."
+    s.model.rules["formalize_rule"] = lambda prompt, schema: {
+        "standing": True, "scope": "messages", "rule": text, "condition": "When writing to Operations"}
+    r = user_rules.save({"text": text}, item=42)
+    ok(r["source_item"] == 42, "case chat is attributed")
+    ok(text in user_rules.pack("reply") and text not in user_rules.pack("build"), "only relevant lanes receive it")
+    user_rules.save({"id": r["id"], "enabled": False})
+    ok(text not in user_rules.pack("draft"), "pause affects the next draft")
+    ok(user_rules.save({"text": text}, item=42)["id"] == r["id"], "replay does not recreate a paused rule")
+    ok(not user_rules.maybe_standing("Where is this ticket?"), "ordinary case questions skip formalization")
+
+
+@scenario("dm", "Conversational bursts cost one small decision and only an unanswered ask becomes a ready draft")
+def conversational_drafts(s: Sim, ok: Checks):
+    from ap import social
+    s.model.rules["social_reply"] = lambda prompt, schema: {"awaiting": True, "draft": "Hey, what's up?"}
+    s.world.post(ANA_DM, ANA, "Are you around?")
+    s.world.post(ANA_DM, ANA, "How are you?")
+    s.run()
+    s.wait(100)
+    s.run()
+    ok(len(s.asks()) == 1, "one approval-ready draft", s.asks())
+    ok([r for r, _ in s.model_calls()] == ["social_reply"], "only one cheap call", [r for r, _ in s.model_calls()])
+    ok(not s.sent_to_others(), "the draft stays private")
+    social.configure(False)
+    ok(not s.asks(), "disabling also withdraws the unsent draft")
+    s.world.post(CARLA_DM, CARLA, "Are you around?")
+    s.run()
+    s.wait(100)
+    s.run()
+    ok(len(s.model_calls()) == 1, "disabled means zero further model calls")
+
+
+@scenario("dm", "A conversational question can be answered in the user's voice without tools, fetching facts, or sending", live="only")
+def conversational_haiku_live(s: Sim, ok: Checks):
+    s.world.post(ANA_DM, ANA, "Are you around? Can I ask you something here instead of starting a meeting?")
+    s.run()
+    s.wait(90)
+    s.run()
+    asks = s.asks()
+    ok(len(asks) == 1, "one concise draft is available", [a["case"] for a in asks])
+    ok(len(s.model_calls("social_reply")) == 1 and len(s.model_calls()) == 1, "one Haiku call only", s.model_calls())
+    ok(not s.sent_to_others(), "nothing sent")
+
+
+@scenario("thread", "A cached conversational draft cannot send after the user has answered in Slack")
+def conversational_stale(s: Sim, ok: Checks):
+    from ap import slack, social
+    s.model.rules["social_reply"] = lambda prompt, schema: {"awaiting": True, "draft": "What's up?"}
+    root = s.world.post(TEAM_CH, ANA, f"<@{ME}> Are you around?")
+    s.run()
+    s.wait(90)
+    s.run()
+    ask = s.asks()[0]
+    cache = slack.CACHED
+    try:
+        slack.CACHED = ("conversations_replies",)
+        social.messages(TEAM_CH, root)
+        s.world.post(TEAM_CH, ME, "I'm here.", thread_ts=root)
+        try:
+            s.approve(ask["id"])
+        except RuntimeError:
+            pass
+        ok(not s.sent_to_others() and not s.asks(), "stale approval withdrawn before sending")
+    finally:
+        slack.CACHED = cache
+
+
+@scenario("dm", "Haiku abstains on a social exchange, and a failed decision is never bought twice")
+def conversational_abstain(s: Sim, ok: Checks):
+    def fail(prompt, schema):
+        raise RuntimeError("provider unavailable")
+    s.model.rules["social_reply"] = lambda prompt, schema: {"awaiting": False, "draft": ""}
+    s.world.post(ANA_DM, ANA, "Are you around?")
+    s.run()
+    s.wait(90)
+    s.run()
+    ok(not s.cases(), "abstention creates no case")
+    s.model.rules["social_reply"] = fail
+    s.world.post(CARLA_DM, CARLA, "Are you around?")
+    s.run()
+    s.wait(90)
+    s.run()
+    s.wait(400)
+    s.run()
+    ok(len(s.model_calls()) == 2 and not s.cases(), "one abstention and one failed attempt, with no retries")
+
+
+@scenario("dm", "A current conversational draft is delivered exactly once through the ordinary approval guard")
+def conversational_approve(s: Sim, ok: Checks):
+    s.model.rules["social_reply"] = lambda prompt, schema: {"awaiting": True, "draft": "What's up?"}
+    s.world.post(ANA_DM, ANA, "Are you around?")
+    s.run()
+    s.wait(90)
+    s.run()
+    ask = s.asks()[0]
+    ok(s.approve(ask["id"]) == "approved", "approval ran through the guard")
+    ok(len(s.sent_to_others()) == 1 and not s.asks(), "one message sent after approval")
 
 
 @scenario("repro", "A reproduction gets only its own repo's configured container command")
@@ -1231,3 +1361,106 @@ def recover_repro_runner(s: Sim, ok: Checks):
         db.update_item(eligible, status="blocked", data={"blocked_reason": reason})
         ok(repro.recover_runner_blocks() == 0, "no repeated paid retry for the same capability")
         ok(all(db.item(i)["status"] == "blocked" for i in [unrelated, stale, other_stage]), "other cases stay untouched")
+
+
+_REVIEW_SCOPE = {"review_author_body_keywords": {"ANA-LI": "café", "dev-user": "inventory"}}
+
+
+@scenario("review", "A restricted author's reviews depend on a word in the PR description, including when requested directly",
+          config=_REVIEW_SCOPE)
+def author_body_review_intake(s: Sim, ok: Checks):
+    from ap import ingest
+
+    s.world.pr("web", 201, "ana-li", "CAFE checkout", body="Adjust the header.")
+    s.world.pr("web", 202, "ana-li", "Colors", body="Unrelated cafeteria and cAfÉtErIa branding.",
+               reviewRequests=[{"login": "sam-rivera"}], isDraft=True)
+    s.world.pr("web", 203, "ana-li", "Invoice rounding", body="Owner: **CAFE**.")
+    s.world.pr("web", 204, "bo-chen", "Fix a cart total", body="Round before summing.")
+    s.world.pr("web", 205, "ana-li", "Receipt", body="Tags: Cafe\u0301.")
+    s.world.pr("web", 206, "ana-li", "Fix spacing", body="", headRefName="café", files=[{"path": "café/file.py"}])
+    s.world.pr("web", 207, "dev-user", "Stock balance", body="The cafe team handled it.", reviewRequests=[{"login": "sam-rivera"}])
+    s.world.pr("web", 208, "dev-user", "Stock alert", body="Fix inventory.", reviewRequests=[{"login": "sam-rivera"}])
+    s.world.post(PR_CH, ANA, "Café squad, please review https://github.com/acme/web/pull/206")
+    ingest.poll_github()
+    found = {c["pr"] for c in s.cases("REVIEW")}
+    ok(found == {203, 204, 205, 208}, "each governed author needs their own whole word in the body", sorted(found))
+    s.world.prs[("web", 201)]["body"] = "Now includes the CAFE fix."
+    ingest.poll_github()
+    ok(db.open_item_for_thread("review:web#201"), "adding the required word to a PR description makes it eligible at the same SHA")
+    ok(not s.model_calls(), "deciding which PR to take costs zero model calls", [role for role, _ in s.model_calls()])
+
+
+@scenario("review", "Queued and retried reviews recheck the current description, including edits with no new commit",
+          config=_REVIEW_SCOPE)
+def author_body_review_queue(s: Sim, ok: Checks):
+    from ap import actions, core, ingest, worker
+
+    pr = s.world.pr("web", 211, "ana-li", "Fix totals", body="Touches café.",
+                    reviewRequests=[{"login": "sam-rivera"}])
+    ingest.poll_github()
+    it = db.open_item_for_thread("review:web#211")
+    if not ok(it, "eligible direct request enters the queue"):
+        return
+    pr["body"] = "A different team's changes."  # GitHub keeps the head SHA when only the body is edited.
+    worker.run_stage(db.item(it["id"]))
+    ok(s.case(it["id"])["status"] == "dropped", "the queued review retires before preparing its checkout", s.notes(it["id"]))
+    ok(not s.case(it["id"])["data"].get("wt"), "irrelevant queued review never checks out the code")
+
+    old = s.world.pr("web", 212, "ana-li", "Retry from last night", body="Unrelated changes.")
+    iid = db.create_item("REVIEW", "blocked", "Review cached before policy change", "review:web#212", repo="web", pr=212,
+                         data={"head_sha": old["headRefOid"], "source_updated_at": old["updatedAt"], "blocked_from": "review_find",
+                               "wt": core.CFG["repos"]["web"]["path"], "review_requested": True})
+    actions.retry(iid)
+    if s.case(iid)["status"] == "review_find":
+        worker.run_stage(db.item(iid))
+    ok(s.case(iid)["status"] == "dropped", "retrying a persisted finder respects the current PR author and body", s.notes(iid))
+    ok(not s.model_calls() and not s.asks() and not s.sent_to_others(), "no model, approval request or outbound review")
+
+
+@scenario("review", "Slack triage and recovered review requests use the PR description",
+          config=_REVIEW_SCOPE)
+def author_body_review_slack(s: Sim, ok: Checks):
+    from ap import context
+
+    def review_triage(prompt, schema):
+        return {"results": [{**result, "class": "REVIEW", "pr_refs": ["web#221"], "needs_joaquin": True}
+                            for result in s.model.triage(prompt, schema)["results"]]}
+
+    s.world.pr("web", 221, "ana-li", "Tweak labels", body="A different area.")
+    s.model.on("agent-ap-triage", review_triage)
+    s.world.post(TEAM_CH, ANA, "The checkout team needs a code review of https://github.com/acme/web/pull/221 before release.")
+    s.ingest()
+    ok(not s.cases("REVIEW"), "Slack triage does not create an out-of-scope review")
+
+    missing = []
+    for number, body in [(222, "A different area."), (223, "A cafe change.")]:
+        s.world.pr("web", number, "ana-li", f"Changes for {number}", body=body)
+        ts = s.world.post(TEAM_CH, BO, f"Please review web#{number} before shipping.")
+        missing.append({"in_fence": True, "title": f"Review web#{number}", "why": "The team asked for a review",
+                        "urgency": 2, "kind": "REVIEW", "ref": f"https://acme.slack.com/archives/{TEAM_CH}/p{ts.replace('.', '')}"})
+    context.create_missing(missing, "backfill")
+    found = {case["pr"] for case in s.cases("REVIEW")}
+    ok(found == {223}, "context backfill opens only the eligible linked pull request", sorted(found))
+
+
+@scenario("review", "An approval that predates a PR description edit cannot send an out-of-scope review", config=_REVIEW_SCOPE)
+def author_body_review_pending_approval(s: Sim, ok: Checks):
+    from ap import approvals, ingest, review_quality
+
+    pr = s.world.pr("web", 231, "ana-li", "Correct checkout totals", body="Cafe team.")
+    ingest.poll_github()
+    it = db.open_item_for_thread("review:web#231")
+    if not ok(it, "the originally eligible review exists"):
+        return
+    payload = {"repo": "web", "pr": 231, "head_sha": pr["headRefOid"], "body": "The total differs when the discount rounds up.",
+               "comments": [], "event": "COMMENT"}
+    stamp = review_quality.stamp("web", 231, pr["headRefOid"], payload["body"], [])
+    db.update_item(it["id"], data={"review_stamp": stamp})
+    ask = approvals.request(it["id"], "github_review", payload, "review_verify", console_only=True)
+    pr["body"] = "A different team's area."
+    try:
+        s.decide(ask["artifact"], "approve")
+    except ValueError:
+        pass  # The console may reject a stale action before it reaches the executor.
+    ok(not any(o["kind"].startswith("gh_review") for o in s.world.outbox), "the stale approval never posts to GitHub")
+    ok(s.case(it["id"])["status"] != "done", "the skipped review is not counted as completed")

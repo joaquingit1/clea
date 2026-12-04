@@ -12,7 +12,7 @@ retry counter, so the case sat in awaiting_human, shown as "Esperando", with no 
 """
 from __future__ import annotations
 
-from . import db, site
+from . import review_scope, db, site
 
 BY = site.t(f"{site.first_name()} from Clea", f"{site.first_name()} desde Clea")
 
@@ -97,6 +97,8 @@ def approve_review(item_id: int) -> dict:
     if it["data"].get("comments"):
         raise ValueError(site.t("this review has comments: it is not an approve", "esta review tiene comentarios: no es un approve"))
     pr = gh.pr_view(it["repo"], it["pr"])
+    if not review_scope.keep(it, pr):
+        raise ValueError(site.t("Outside the configured review scope", "Fuera del filtro de revisiones"))
     if pr["state"] != "OPEN":
         raise ValueError(site.t(f"that PR is no longer open ({pr['state'].lower()})", f"ese PR ya no está abierto ({pr['state'].lower()})"))
     read = it["data"].get("head_sha")

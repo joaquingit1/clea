@@ -166,7 +166,9 @@ def lifecycle() -> dict:
             db.x("UPDATE rules SET status='rejected' WHERE id=?", r["id"])
             db.add_signal("rule_rejected_by_evals", {"rule": r["text"], "detail": verdict})
     stale = now() - L["retire_unused_days"] * 86400
-    for r in db.q("SELECT * FROM rules WHERE status='active'"):
+    from . import user_rules
+    user_rules._ensure()
+    for r in db.q("SELECT * FROM rules WHERE status='active' AND id NOT IN (SELECT rule_id FROM workspace_rule_edits)"):
         if r["contradictions"] >= 2 + len(json.loads(r["evidence"])) // 3 or (r["last_used_at"] or r["activated_at"] or 0) < stale:
             db.x("UPDATE rules SET status='retired' WHERE id=?", r["id"])
             changed["retired"].append(r["id"])

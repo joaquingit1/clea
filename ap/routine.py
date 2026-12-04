@@ -26,10 +26,12 @@ def call(agent, prompt, schema, lane, item_id, timeout):
         return None
     started = time.monotonic()
     try:
-        from . import claude
+        from . import claude, muse
         item_id = freshness.eligible_dispatch(item_id)
         path = claude.prompt_path(f"agent-{agent}")
         instructions = claude.render(path.read_text().split("---", 2)[-1]) if path.is_file() else ""
+        if rules := muse.rules_pack(lane):
+            instructions += f"\n\n## Rules for this lane (apply when their condition matches)\n{rules}"
         message = f"{instructions}\n\n{prompt}\n\nReturn only JSON matching:\n{json.dumps(schema)}"
         with tempfile.TemporaryDirectory(prefix="clea-classify-") as workspace:
             settings = {"agent": {"classifier": {"description": "Classify supplied text", "mode": "primary",

@@ -102,10 +102,10 @@ def _pace(method: str) -> None:
         time.sleep(max(0.2, min(wait, 5)))
 
 
-def _call(method: str, **kw) -> dict:
+def _call(method: str, *, fresh: bool = False, **kw) -> dict:
     chat = threading.current_thread().name.startswith("chat")
     key = None
-    if method in CACHED and not chat:
+    if method in CACHED and not chat and not fresh:
         key = (method, tuple(sorted((k, str(v)) for k, v in kw.items())))
         with _RL.lock:
             hit = _RL.__dict__.setdefault("cache", {}).get(key)
@@ -140,10 +140,10 @@ def _call(method: str, **kw) -> dict:
     raise RuntimeError(f"slack {method}: rate limited")
 
 
-def history(channel: str, oldest: str, pages: int = 5) -> list[dict]:
+def history(channel: str, oldest: str, pages: int = 5, *, fresh: bool = False) -> list[dict]:
     out, cursor = [], None
     for _ in range(pages):
-        d = _call("conversations_history", channel=channel, oldest=oldest, limit=200, cursor=cursor)
+        d = _call("conversations_history", fresh=fresh, channel=channel, oldest=oldest, limit=200, cursor=cursor)
         out += d.get("messages", [])
         cursor = (d.get("response_metadata") or {}).get("next_cursor")
         if not cursor:
@@ -157,14 +157,14 @@ def latest_ts(channel: str) -> str | None:
     return msgs[0]["ts"] if msgs else None
 
 
-def replies(channel: str, thread_ts: str, oldest: str | None = None, pages: int = 5) -> list[dict]:
+def replies(channel: str, thread_ts: str, oldest: str | None = None, pages: int = 5, *, fresh: bool = False) -> list[dict]:
     """The whole thread (root first), following the cursor: a long thread's newest replies are on page 2+."""
     kw = {"channel": channel, "ts": thread_ts, "limit": 200}
     if oldest:
         kw["oldest"] = oldest
     out, cursor = [], None
     for _ in range(pages):
-        d = _call("conversations_replies", **kw, **({"cursor": cursor} if cursor else {}))
+        d = _call("conversations_replies", fresh=fresh, **kw, **({"cursor": cursor} if cursor else {}))
         out += d.get("messages", [])
         cursor = (d.get("response_metadata") or {}).get("next_cursor")
         if not cursor or not d.get("has_more", True):

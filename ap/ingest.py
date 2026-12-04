@@ -12,7 +12,7 @@ import json
 import re
 import time
 
-from . import cases, db, freshness, gh, merge_order, site, slack
+from . import review_scope, cases, db, freshness, gh, merge_order, site, slack
 from .core import CFG, log, now
 
 SELF = CFG["self_user_id"]
@@ -145,6 +145,8 @@ def continue_case(case: dict, ev_id: int, ts: str, text: str, dm: bool) -> None:
     """A new message in a reply case's conversation: the case rereads it (after his own answer a small model first
     asks whether the news needs him, replies._settled_by_him). A closed case starts a new round instead of a new case."""
     d = case["data"]
+    if d.get("social_reply"):  # substantive work takes the normal path on this same case
+        db.update_item(case["id"], data={"social_reply": False, "explain_tried": False})
     _note_update(case, ev_id, ts, text)
     if case["status"] in db.TERMINAL:
         child = db.item(d["child"]) if d.get("child") else None
@@ -218,7 +220,14 @@ def _event_from_msg(ch: str, m: dict, source: str, extra: dict | None = None) ->
                     log("ingest: case bound to its ticket", item=owner["id"], ticket=key)
             except Exception as e:
                 log("ingest: ticket bind failed", key=key, err=str(e)[:160])
+    if new and m.get("user") and slack.is_human(m):
+        from . import social
+        social.invalidate(ch, m)
     if new and m.get("user") and m.get("user") != SELF and slack.is_human(m):
+        if social.intercept(ch, m, extra):
+            ev = db.q1("SELECT id FROM events WHERE key=?", key)
+            prefilter.drop_event(ev["id"], "conversation")
+            return new
         aimed = _aimed(ch, m, extra)
         try:  # news in the thread of an open case goes to that case first, deterministically (ap/impact.py)
             from . import impact
@@ -629,6 +638,9 @@ def poll_threads(only=None, limit=None) -> int:
             else:
                 entry.update(seen=max(entry["seen"], seen, key=float), touched=max(entry["touched"], touched), polled=now())
             db.kv_set("threads", current)
+    if only is None:
+        from . import social
+        social.drain()
     return n
 
 
@@ -725,11 +737,17 @@ def poll_github() -> dict:
     stats = {"own": 0, "reviews": 0}
     from . import freshness, pr_activity
     snapshots = github_searches()
+    rules = review_scope.settings()
     for repo in CFG["repos"]:
         own = snapshots[(repo, "own")]
         candidates = {p["number"]: p for (r, _), found in snapshots.items() if r == repo for p in (found or [])}
         try:
-            dates = pr_activity.qualify(repo, list(candidates.values()))
+            own_numbers = {p["number"] for p in own or []}
+            excluded = {n for n, p in candidates.items() if n not in own_numbers and not review_scope.allows(repo, n, p, rules=rules)}
+            for n in excluded:
+                if existing := db.open_item_for_thread(f"review:{repo}#{n}"):
+                    review_scope.keep(existing, candidates[n])
+            dates = pr_activity.qualify(repo, [p for n, p in candidates.items() if n not in excluded])
         except Exception as exc:
             log("ingest: GitHub activity unavailable", repo=repo, error=type(exc).__name__)
             continue
@@ -754,7 +772,7 @@ def poll_github() -> dict:
             for p in found:
                 # a hold marker in the title is a draft too
                 draft = p.get("isDraft") or merge_order.HOLD.search(p.get("title") or "")
-                if p["number"] in seen or (draft and not requested) or not freshness.recent(dates.get(p["number"])):
+                if p["number"] in excluded or p["number"] in seen or (draft and not requested) or not freshness.recent(dates.get(p["number"])):
                     continue
                 seen.add(p["number"])
                 stats["reviews"] += _maybe_review_item(repo, p, requested=requested, activity=dates[p["number"]])
@@ -817,6 +835,11 @@ def _maybe_review_item(repo: str, p: dict, requested: bool = False, asked_now: b
     however long the pull request itself sat untouched."""
     key = f"review:{repo}#{p['number']}"
     current = db.open_item_for_thread(key)
+    if current:
+        if not review_scope.keep(current, p):
+            return 0
+    elif not review_scope.allows(repo, p["number"], p):
+        return 0
     if current and requested:
         _record_review_request(current, requested_at)
     if current or gh.bot_author(p.get("author")):
@@ -825,7 +848,8 @@ def _maybe_review_item(repo: str, p: dict, requested: bool = False, asked_now: b
     if is_spec(p.get("title") or ""):
         return 0  # a spec is never reviewed (reviews.SPEC_TITLE); one that says so only in its body drops at prepare
     last = db.q1("SELECT status, data FROM items WHERE thread_key=? ORDER BY id DESC LIMIT 1", key)
-    if last and not (asked_now and last["status"] == "expired") and json.loads(last["data"]).get("head_sha") == p["headRefOid"]:
+    previous = json.loads(last["data"]) if last else {}
+    if last and not previous.get("outside_review_scope") and not (asked_now and last["status"] == "expired") and previous.get("head_sha") == p["headRefOid"]:
         return 0  # already reviewed this exact head
     if not asked_now and site.backlog(activity if activity is not None else p.get("updatedAt")):
         return 0  # the second: found by a search, and untouched since before this install started (site.intake_since)
@@ -966,7 +990,7 @@ def rejudge_drops(revs: dict[str, str], hours: int = 48, limit: int = 15) -> int
     # one look per conversation: the newest case of a thread reads all of it, so an older drop of the same thread is
     # not asked again, and could not reopen next to a newer open case anyway (2026-10-02 15:32: #414, #423 and #425
     # were three drops of one thread, all queued for the rejudge)
-    for r in db.q("SELECT id, data FROM items i WHERE kind='REPLY' AND status='dropped' AND updated_at>? "
+    for r in db.q("SELECT id, data FROM items i WHERE kind='REPLY' AND status='dropped' AND json_extract(data,'$.social_reply') IS NOT 1 AND updated_at>? "
                   "AND (thread_key IS NULL OR id=(SELECT MAX(id) FROM items j WHERE j.thread_key=i.thread_key)) "
                   "ORDER BY updated_at DESC",
                   now() - hours * 3600) if rev else ():

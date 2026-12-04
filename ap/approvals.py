@@ -18,7 +18,7 @@ import threading
 import re
 from datetime import datetime
 
-from . import db, gh, site, slack
+from . import review_scope, db, gh, site, slack
 from .core import CFG, log, now
 
 APPROVE_WORDS = re.compile(r"^\s*(?:(?:dale|ok|okay|okey|oka|si|sí|s[ií]+|mandalo|mandale|mand[aá]|enviar|envialo|publicalo|"
@@ -141,7 +141,7 @@ def ask_suffix(note: str = "") -> str:
 
 def request(item_id: int, kind: str, payload: dict, revise_status: str, text: str | None = None,
             thread_ts: str | None = None, edit_ts: str | None = None, keep_status: bool = False,
-            lint_note: str | None = None) -> dict:
+            lint_note: str | None = None, console_only: bool = False) -> dict:
     """Ask the user; the item waits in awaiting_approval until he answers. With `text` (a case
     report that already carries the sendable text verbatim) the report itself is the ask;
     with `thread_ts` it lands inside that case's self-DM thread. A slack_send payload is linted first;
@@ -160,7 +160,7 @@ def request(item_id: int, kind: str, payload: dict, revise_status: str, text: st
         text = f"🟡 *{head}?*\n{body}"
     text += ask_suffix(note)
     ts, stale = None, []
-    if acting("urgent_pings"):
+    if not console_only and acting("urgent_pings"):
         if edit_ts:  # the case root itself becomes the (single, current) ask; side asks are other messages and stay
             # (2026-10-01: each announce killed the case's own team and PR-channel asks, 14 on 7 cases, and the
             # babysit's nudge for cometa#2436 then asked the squad a second time from #409)
@@ -178,7 +178,7 @@ def request(item_id: int, kind: str, payload: dict, revise_status: str, text: st
     art = db.add_artifact(item_id, "approval", ts or "", json.dumps(
         {"kind": kind, "payload": payload, "revise_status": revise_status, "seen_reply": ts or "0",
          "stale_reactions": stale, "thread_ts": thread_ts or ts, "ask_text": text[:3500], "keep_status": keep_status,
-         "act": CFG.get("mode") == "act"}, ensure_ascii=False))
+         "console_only": console_only, "act": CFG.get("mode") == "act"}, ensure_ascii=False))
     if keep_status:  # a side ask (e.g. the team message for a PR): the case keeps its own lifecycle
         db.update_item(item_id, data={"needs_you": True})
     else:
@@ -380,7 +380,19 @@ def _apply_side(a, meta, it, decision, text) -> None:
 
 
 def _apply(a, meta, it, decision, text) -> None:
+    if decision == "approve" and meta["kind"] == "github_review" and not review_scope.keep(it):
+        raise ValueError(site.t("Outside the configured review scope", "Fuera del filtro de revisiones"))
     root = meta.get("thread_ts") or a["ref"]
+    if decision == "approve" and (source_ts := meta["payload"].get("social_source_ts")):
+        from . import social
+        p = meta["payload"]
+        fresh = social.current(p["channel"], p.get("thread_ts"), source_ts)
+        latest = db.q1("SELECT outcome FROM artifacts WHERE id=?", a["id"])
+        if not latest or latest["outcome"] is not None:
+            return
+        if not fresh:
+            social.retire(it)
+            return
     if decision == "approve":
         try:
             res = execute(meta["kind"], meta["payload"], ask_ts=a["ref"])
@@ -421,7 +433,7 @@ def reissue_shadow_asks() -> int:
     n = 0
     for a in db.q("SELECT * FROM artifacts WHERE kind='approval' AND outcome IS NULL"):
         meta = json.loads(a["content"])
-        if meta.get("act"):
+        if meta.get("act") or meta.get("console_only"):
             continue
         it = db.item(a["item_id"])
         if not it or it["status"] != "awaiting_approval":
@@ -683,6 +695,8 @@ def _review_by_policy(a, meta: dict, it: dict) -> None:
         meta.pop("policy_tried")
         return _save_meta(a["id"], meta)
     if pr["state"] != "OPEN":
+        return
+    if not review_scope.keep(it, pr):
         return
     if pr["headRefOid"] != p["head_sha"]:
         supersede(a, meta, site.t("the PR changed since this review: redoing it over what it is today, and it posts on its own",
