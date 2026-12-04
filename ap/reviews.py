@@ -7,7 +7,7 @@ import json
 import re
 from pathlib import Path
 
-from . import review_quality, approvals, claude, db, finders, gh, outbound, site, worktree
+from . import review_scope, review_quality, approvals, claude, db, finders, gh, outbound, site, worktree
 from .core import CFG, item_dir, log, now
 
 VERIFY_SCHEMA = {"type": "object", "required": ["comments", "body", "dropped"], "properties": {
@@ -61,6 +61,8 @@ def prepare(it: dict) -> None:
         return db.update_item(it["id"], next_run_in=180)
     repo, n = it["repo"], it["pr"]
     pr = gh.pr_view(repo, n)
+    if not review_scope.keep(it, pr):
+        return
     me = CFG["self_github"]
     requested = any((rr.get("login") == me) for rr in pr.get("reviewRequests") or [])
     # a draft is reviewed only when its author asked the user by name (ingest.poll_github)
@@ -125,6 +127,8 @@ def _current_review(it: dict) -> bool:
     if state != "OPEN" or not target.get("headRefOid"):
         db.update_item(it["id"], next_run_in=300, note=site.t("Waiting for GitHub to confirm the revision", "Esperando la revisión actual de GitHub"))
         return False
+    if not review_scope.keep(it, target):
+        return False
     if target["headRefOid"] != it["data"].get("head_sha"):
         db.update_item(it["id"], status="review_prepare", next_run_in=0, note=site.t("GitHub revision changed before review", "El PR cambió antes de la revisión"))
         return False
@@ -147,6 +151,8 @@ def find(it: dict) -> None:
 def _clean(it: dict, said: str = "") -> None:
     """A clean review is a deliverable too: before, it parked with a note nothing read, so he never heard of it
 ."""
+    if not review_scope.keep(it):
+        return
     db.add_signal("review_clean", {"repo": it["repo"], "pr": it["pr"]}, it["id"])
     since = it["data"].get("since_sha")
     what = (site.t(f"what is new since your review at {since[:7]}", f"lo nuevo desde tu review en {since[:7]}") if since
@@ -193,6 +199,8 @@ def approve_clean(it: dict) -> bool:
         return False
     db.update_item(it["id"], data={"approve_tried": now()})
     pr = gh.pr_view(it["repo"], it["pr"])
+    if not review_scope.keep(it, pr):
+        return False
     if pr["state"] != "OPEN" or pr["isDraft"]:
         return False
     if pr["headRefOid"] != d.get("head_sha"):
@@ -310,9 +318,12 @@ def verify(it: dict) -> None:
 
 
 def post(it: dict) -> None:
+    pr = gh.pr_view(it["repo"], it["pr"])
+    if not review_scope.keep(it, pr):
+        return
     d = item_dir(it["id"])
     rv = json.loads((d / "review.json").read_text())
-    head, read = gh.pr_view(it["repo"], it["pr"])["headRefOid"], it["data"]["head_sha"]
+    head, read = pr["headRefOid"], it["data"]["head_sha"]
     # a push after the review read the PR leaves it pinned to the head it read, as when the PR moves while the ask waits
     # for him (hours); going back to review_prepare redid both finders, 2.2-2.6 USD each time (10-07 #602 and #633, 10-08
     # #644). What came after is reviewed once he submits: prepare then reads only the commits since his review

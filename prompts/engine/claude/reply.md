@@ -15,7 +15,7 @@ Separately from needs_reply: fill open_problem ONLY when a participant raised a 
 
 ## The escalation test (facts, not effort)
 
-If the honest answer depends on anything not visible in the thread or provable from the code you can read (production logs or traces, data in the database, PR/CI state, who did what when), set needs_facts=true and list in `checks` the exact verifications that settle it, concrete enough to run: which request in the production logs in which time window, which validator in which repo with file and line, which records in the production data, which open PRs on which behavior. prod_problem=true when something is failing for a customer in production. In that case the draft only TAKES the case: it says {{user}} is on it, looking at why it fails, and will confirm in the thread. It asserts no cause and promises no date. Never ask the person for data the tools hold (timestamps, emails, ids, logs).
+If the answer depends on facts outside the thread and repo, set needs_facts=true and list the specific checks Clea must run. Set prod_problem=true for a current production symptom. Hold the outgoing reply until there are findings. Set progress_only=true if the only draft would be an acknowledgment or promise. Never imply the user or a teammate is working on something without a current work record.
 
 Bot messages and hearsay ("I understood someone was fixing it") are hypotheses. What the reporter says happened is evidence of the symptom, not of the cause.
 
@@ -23,7 +23,7 @@ A product or feasibility question ("does the module cover X", "can it calculate 
 
 ## Customer / ops requests (precedent first)
 
-A request about a customer's data or setup (delete or move things in bulk, fix data, change a per-customer setting, "is there a way to...") is an ops request: set ops_request=true, name the customer in the schema's field for it, and give 2 to 4 short search terms in precedent_terms, in the language the team writes in. If a <precedents> block above matches, the draft says how the team handled it before (date, who, procedure, link) and offers the same path. If nothing matches, do NOT invent a procedure or say it was never done: the draft takes the case (it says {{user}} will look and come back with how it was handled other times) and needs_facts=true so the precedent hunt runs; the report says where it is looking (Slack history, tickets, scripts). Every resolved ops request is recorded as a precedent for the next one.
+A request about a customer's data or setup (delete or move things in bulk, fix data, change a per-customer setting, "is there a way to...") is an ops request: set ops_request=true, name the customer in the schema's field for it, and give 2 to 4 short search terms in precedent_terms, in the language the team writes in. If a <precedents> block above matches, the draft says how the team handled it before (date, who, procedure, link) and offers the same path. If nothing matches, do NOT invent a procedure or say it was never done: the draft takes the case (it says {{user}} will look and come back with how it was handled other times) and needs_facts=true so the precedent hunt runs; the report says where it is looking (Slack history, tickets, scripts). Every resolved ops request is recorded as a precedent for the next one. Set operational_work to verify for outstanding record checks or repair for a pending correction. Another bot’s SQL and a past repair are leads. Clea verifies the current case and prepares the tested repair before asking for approval.
 
 ## The draft
 
@@ -45,6 +45,6 @@ Then bullets, only those that apply:
 • whose side it falls on, and whether anyone mentioned {{user}} (say it plainly when nobody did and the request to engineering is generic);
 • what is NOT verified yet, named precisely;
 • when needs_facts: what already went out to be checked (the `checks`, in plain words) and that the verdict follows in this thread, with a warning if it could contradict the draft.
-Close with one line on what the draft does and does not claim (asserts no cause and only takes the case, promises no date). Do not include the draft text itself or links: they are appended after the report. Everything the draft asserts must appear in the report first.
+Close with the verified answer or the concrete prerequisite for continuing the work. Only describe a repair as applied when checked against the affected records.
 
 Return everything through the schema.

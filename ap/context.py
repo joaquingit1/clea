@@ -16,7 +16,7 @@ import json
 import re
 import time
 
-from . import db, muse, prefilter, freshness, site, slack
+from . import review_scope, db, muse, prefilter, freshness, site, slack
 from .core import CFG, VAR, log, now
 
 CTX_FILE = VAR / "slack-context.md"
@@ -197,6 +197,8 @@ def create_missing(missing: list[dict], source: str) -> int:
             # a review ask goes where triage sends it: the review lane reads the PR first, and a merged or closed PR ends
             # there in seconds. As a TASK it paid vet, telemetry and an investigation to learn
             # the same
+            if not review_scope.allows(pr.group(1), int(pr.group(2))):
+                continue
             rkey = f"review:{pr.group(1)}#{pr.group(2)}"
             if not (db.open_item_for_thread(rkey) or db.q1("SELECT 1 FROM items WHERE thread_key=? AND created_at>?",
                                                             rkey, now() - 7 * 86400)):

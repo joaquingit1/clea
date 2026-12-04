@@ -13,6 +13,7 @@ import json
 import re
 
 
+from . import ops_work
 from . import approvals, claude, context, db, muse, outbound, site, slack
 from .core import CFG, item_dir, log, now
 from .tasks import READ_ROOT, _context
@@ -29,11 +30,14 @@ SELF = CFG["self_user_id"]
 
 
 REPLY_OPUS = {"type": "object", "required": ["needs_reply", "why", "draft", "needs_facts", "checks", "prod_problem",
-                                            "someone_else_owns", "target", "report"], "properties": {
+                                            "someone_else_owns", "target", "report", "progress_only", "operational_work"], "properties": {
     "needs_reply": {"type": "boolean"}, "why": {"type": "string"}, "draft": {"type": "string"},
     "needs_facts": {"type": "boolean"}, "checks": {"type": "array", "items": {"type": "string"}},
     "prod_problem": {"type": "boolean"}, "someone_else_owns": {"type": "boolean"},
     "target": {"type": "string", "enum": ["thread", "team_channel"]}, "report": {"type": "string"},
+    "progress_only": {"type": "boolean", "description": "The draft only acknowledges, promises to investigate or says work is in progress."},
+    "operational_work": {"type": "string", "enum": ["none", "verify", "repair"],
+                         "description": "Use repair for an owned pending data correction, verify for a question about specific live records. A social request or a general usage question is none."},
     "ops_request": {"type": "boolean", "description": site.own(
         "a customer/ops request about a school's data or setup (bulk delete/move, data fix, per-school config, 'hay forma de...')",
         "a customer/ops request about a customer's data or setup (bulk delete/move, data fix, per-customer config, 'is there a way to...')")},
@@ -148,10 +152,13 @@ def _decide(it: dict, lead: str = "") -> dict:
     dossier = d.get("dossier")
     prompt = ((f"{site.marker()} ASKED FOR CHANGES to the previous draft: {d['revision']}\nPrevious draft: "
                f"{json.dumps(d.get('revision_of'), ensure_ascii=False)[:3000]}\n\n" if d.get("revision") else "")
-              + (f"VERIFIED INVESTIGATION (by Opus, with repo + org research): {json.dumps(dossier, ensure_ascii=False)[:6000]}\n"
+              + (f"CASE INVESTIGATION (respect its confidence and open questions): {json.dumps(dossier, ensure_ascii=False)[:6000]}\n"
                  f"The draft must reflect these facts; where the investigation says only a human knows something, ask for "
                  f"exactly that: {json.dumps(dossier.get('questions', []), ensure_ascii=False)}\n\n" if dossier else "")
               + f"{context.render(limit=4000)}\n\n{ctx}")
+    if d.get("ops_checks"):
+        prompt = ("Confirmed live findings: " + json.dumps(d["ops_checks"], ensure_ascii=False)[:4000]
+                  + "\nUse these findings to answer directly. Describe only completed actions.\n" + prompt)
     if d.get("report_ts"):
         # the update replaces the report's Spanish first-line shape, so it says its language itself: as 'what changed
         # since', #792, #837 (twice) and #734 reached his DM as 'Since the first report:...'
@@ -189,7 +196,12 @@ def _decide(it: dict, lead: str = "") -> dict:
 def reply_draft(it: dict) -> None:
     """One Opus pass: decide, gather, draft, report. Runs in the quick pool so it never waits
     behind a build or the free-model queue (v1's reply lane ran on Opus for the same reason)."""
+    if it["data"].get("social_reply"):
+        from . import social
+        return social.revise(it)
     d = it["data"]
+    if ops_work.route(it):
+        return
     child = db.item(d["child"]) if d.get("child") else None
     if _not_ours(it, child):
         return _verified_by(it, child)
@@ -215,6 +227,14 @@ def reply_draft(it: dict) -> None:
         log("reply: report in English, drafted once more", item=it["id"])
         r = _decide(it, "Your previous `report` came out in English. Write `report` in "
                     + site.own("rioplatense Spanish", site.language_name()) + ".\n\n")
+    work = r.get("operational_work")
+    if (work in ("repair", "verify") and not d.get("ops_result") and not r.get("someone_else_owns")
+            and (d.get("dossier") or {}).get("in_fence", True)):
+        ds = {**(d.get("dossier") or {}), "problem_kind": "ops", "in_fence": True, "operational_work": work, "scope_name": r.get("school"),
+              "problem": (d.get("dossier") or {}).get("problem") or d.get("text") or it["title"],
+              "questions": r.get("checks") or [], "recommendation": "build" if work == "repair" else "ask"}
+        if ops_work.route(it, ds):
+            return
     redraft = bool(d.get("report_ts"))
     root_key = re.sub(r"(:idea|:verify)+$", "", it["thread_key"])
     is_root = root_key == it["thread_key"]
@@ -241,6 +261,14 @@ def reply_draft(it: dict) -> None:
         db.update_item(it["id"], next_run_in=600, data={"moved_redrafts": d.get("moved_redrafts", 0) + 1},
                        note=f"{moved}: " + site.t("drafting it again with that", "lo rehago con eso"))
         return
+    if r.get("progress_only"):
+        if child and child["status"] not in db.TERMINAL:
+            return db.update_item(it["id"], status="dropped", note=site.t(f"Work tracked in #{child['id']}", f"El trabajo sigue en el caso #{child['id']}"), data={"needs_you": False})
+        if not r.get("someone_else_owns") and (r.get("open_problem") or r.get("prod_problem") or r.get("needs_facts")):
+            return db.update_item(it["id"], kind="TASK", status="investigate", next_run_in=0,
+                                  data={"checks": r.get("checks") or [], "reply_text": None, "needs_you": False},
+                                  note=site.t("Investigating before replying", "Investigando antes de responder"))
+        return db.update_item(it["id"], status="dropped", data={"needs_you": False}, note=site.t("No substantive answer to send", "No hay una respuesta concreta para enviar"))
     db.update_item(it["id"], data={"reply_text": r["draft"], "reply_opus": r, "drafted_at": read_at, "after_approval": "done",
                                    "gist": (r.get("board_line") or "")[:120] or None})
     from . import precedents
@@ -282,7 +310,7 @@ def reply_draft(it: dict) -> None:
         payload = {"channel": d["channel"], "thread_ts": None if d.get("dm") else d.get("thread_ts"), "text": r["draft"]}
     from . import report
     child = db.item(db.item(it["id"])["data"].get("child") or 0)
-    if (child and child["status"] not in db.TERMINAL and not d.get("verified") and not r.get("prod_problem")
+    if (child and child["status"] not in db.TERMINAL and not d.get("verified")
             and now() - child["created_at"] < 3 * 3600):
         # a verification is running: no "lo tomo y mañana te paso" placeholder. Its verdict always redrafts this case
         # (tasks.investigate), so an ask now is superseded minutes later: 14 of 14 'redraft with the verified facts'

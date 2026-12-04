@@ -1,3 +1,6 @@
+import { ReviewScopeSettings } from "./ReviewScopeSettings";
+import { ConversationSettings } from "./ConversationSettings";
+import { WorkspaceRules } from "./WorkspaceRules";
 import { ChevronDown, RotateCcw } from "lucide-react";
 import { useState } from "react";
 import { t } from "../i18n";
@@ -19,7 +22,7 @@ export function Settings({ state }: { state: SetupState | null }) {
   if (!state)
     return (
       <div className="grid h-full place-items-center px-8 text-center text-[14px] text-fg-2">
-        <p>{t("settings.failed")}</p>
+        <div><p>{t("settings.failed")}</p><WorkspaceRules /><ConversationSettings /><ReviewScopeSettings /></div>
       </div>
     );
 
@@ -52,6 +55,7 @@ export function Settings({ state }: { state: SetupState | null }) {
           <h1 className="text-[22px] font-semibold tracking-[-0.02em]">{t("settings.title")}</h1>
           <p className="mt-1 text-[14px] text-fg-2">{t("settings.lead")}</p>
         </header>
+        <WorkspaceRules /><ConversationSettings /><ReviewScopeSettings />
         <FrameProvider value={{ mode: "settings", done: () => {} }}>
           <div className="rise rise-1 mt-7 space-y-2.5">
             {state.steps.map((s) => {

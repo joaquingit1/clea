@@ -28,6 +28,10 @@ Or, from a terminal: `xattr -dr com.apple.quarantine /Applications/Clea.app`.
 To check what you downloaded, compare `shasum -a 256 Clea-<version>-arm64.dmg` with the hash in the release notes,
 or build the same image yourself with `make dmg`.
 
+A local build uses the committed product sources at `HEAD`. You can check which commit a packaged app runs with
+`cat /Applications/Clea.app/Contents/Resources/engine/REVISION` (adjust the path if you installed it elsewhere).
+The packaged app keeps its configuration, learned rules, style and case history under `CLEA_HOME`.
+
 ## Or run from source
 
 ```

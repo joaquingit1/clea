@@ -277,8 +277,42 @@ def _humanize(note: str, dst: str) -> str:
     return f"{base}: {n[:220]}" if n else base
 
 
-def thread_summary(it: dict, asks: dict, cache: dict | None = None, prmap: dict | None = None, detail: bool = False) -> dict:
+def _ticket_from_source(key: str) -> str | None:
+    source, _, value = (key or "").partition(":")
+    if source not in ("jira", "demand"):
+        return None
+    if source == "demand" and not site.prefixes():
+        return None  # A demand slug is lowercased and can also be an ordinary phrase.
+    ticket = value.upper()
+    return ticket if re.fullmatch(site.ticket_key(digits=site.ticket_digits()), ticket) else None
+
+
+def _thread_tickets() -> dict:
+    """A ticket-keyed record and an older Slack record may share a source conversation. Resolve once per listing."""
+    tickets = {}
+    for row in db.q("SELECT thread_key, json_extract(data,'$.jira') AS jira, json_extract(data,'$.channel') AS channel, "
+                    "coalesce(json_extract(data,'$.thread_ts'), json_extract(data,'$.ts')) AS root FROM items "
+                    "WHERE thread_key GLOB 'jira:*' OR thread_key GLOB 'demand:*'"):
+        ticket = row["jira"] or _ticket_from_source(row["thread_key"])
+        if ticket and row["channel"] and row["root"]:
+            tickets.setdefault((row["channel"], row["root"]), set()).add(ticket)
+    return tickets
+
+
+def _display_ticket(it: dict, thread_tickets: dict | None) -> str | None:
     d = it["data"]
+    direct = d.get("jira") or _ticket_from_source(it["thread_key"])
+    channel, root = d.get("channel"), d.get("thread_ts") or d.get("ts")
+    if direct or not (channel and root):
+        return direct
+    if thread_tickets is None:
+        thread_tickets = _thread_tickets()
+    keys = thread_tickets.get((channel, root), ())
+    return next(iter(keys)) if len(keys) == 1 else None
+
+
+def thread_summary(it: dict, asks: dict, cache: dict | None = None, prmap: dict | None = None, detail: bool = False,
+                   thread_tickets: dict | None = None) -> dict:
     note, at = _last_note(it["id"])
     a = asks.get(it["id"], [])
     nxt = _next(it, a, prmap if prmap is not None else _prmap(), cache, detail)
@@ -288,7 +322,7 @@ def thread_summary(it: dict, asks: dict, cache: dict | None = None, prmap: dict 
     elif phase == "you":  # 'you' only with something he can do: otherwise who it really waits on
         phase = "running" if _working(it) else "waiting"
     return {"id": it["id"], "kind": KIND.get(it["kind"], it["kind"]), "status": it["status"], "stage": (site.t("Queued", "En cola") if phase == "waiting" and it["status"] in ACTIVE else STAGE.get(it["status"], it["status"])),
-            "phase": phase, "headline": _name(it), "origin": _origin(it), "ticket": d.get("jira"),
+            "phase": phase, "headline": _name(it), "origin": _origin(it), "ticket": _display_ticket(it, thread_tickets),
             "need": _need_line(nxt), "next": nxt,
             "last": note, "updated": it["updated_at"] or at,
             "created": it["created_at"], "urgency": it["urgency"], "prs": _prs(it), "asks": len(a)}
@@ -404,7 +438,8 @@ def threads(limit: int = 300, prmap: dict | None = None) -> list[dict]:
                 "AND NOT (kind='REVIEW' AND status IN ('dropped','expired','failed')) "
                 "ORDER BY updated_at DESC LIMIT ?", now() - 7 * 86400, limit)
     cache = _S.__dict__.setdefault("pr_states", _TTL(PR_STATE_TTL))
-    return [thread_summary(db.item(r["id"]), asks, cache, prmap) for r in rows]
+    thread_tickets = _thread_tickets()
+    return [thread_summary(db.item(r["id"]), asks, cache, prmap, thread_tickets=thread_tickets) for r in rows]
 
 
 PR_STATE_TTL = 900
@@ -1038,6 +1073,8 @@ def _quick(convo: str, on_text=None, on_ack=None, force_no: bool = False) -> dic
     prompt = (f"STATE:\n{_quick_state()}\n\nCONVERSATION (answer his last message):\n{convo}\n\n"
               + ("This is an instruction to act or to look into something: your first line is NO." if force_no
                  else "First line SI or NO, as your instructions say."))
+    from . import user_rules
+    prompt = user_rules.apply_to_prompt("console_fast", prompt)
     sess = _take_session()
     buf, verdict, ev = "", None, {}
     try:
@@ -1134,6 +1171,18 @@ def _answer(conv: str, item: int | None, my: int) -> None:
     convo = "\n".join(f"{site.first_name().upper() if h['role'] == 'user' else 'CLEA'}: {h['text'][:2000]}" for h in hist
                        if h["role"] != "system" and not json.loads(h["meta"] or "{}").get("ack"))
     last = next((h["text"] for h in reversed(hist) if h["role"] == "user"), "")
+    from . import user_rules
+    if item and user_rules.maybe_standing(last):
+        try:
+            rule = user_rules.save({"text": last}, item=item)
+        except (claude.ClaudeError, ValueError) as exc:
+            # An optional preference check must not swallow the operator's case question.
+            log("case preference unavailable", item=item, error=type(exc).__name__)
+            rule = None
+        if rule and rule["status"] == "active":
+            _store(conv, "agent", site.t("Saved workspace rule", "Regla guardada") + " · " + rule["text"], item, {"rule_id": rule["id"]})
+            if not rule.get("has_case_request", True):
+                return
     _thinking()[conv] = {"since": now(), "step": THINKING, "steps": 0}
     quick: dict = {}
 
@@ -1424,6 +1473,15 @@ class _H(http.server.BaseHTTPRequestHandler):
                 return self._json(mod.snapshot()["threads"])
             if path == "/api/activity":
                 return self._json(mod.activity())
+            if path == "/api/review-scope":
+                from . import review_scope
+                return self._json(review_scope.settings())
+            if path == "/api/social-replies":
+                from . import social
+                return self._json({"enabled": social.enabled()})
+            if path == "/api/rules":
+                from . import user_rules
+                return self._json({"rules": user_rules.listing()})
             if path == "/api/chats":
                 return self._json(mod.chats())
             if path == "/api/config":  # the workspace this install works in: the app's code names no organization
@@ -1468,6 +1526,15 @@ class _H(http.server.BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0) or 0) or b"{}")
             if self.path.startswith("/api/setup/"):
                 return mod._H.setup_impl(self, "POST", self.path.split("?", 1)[0], body)
+            if self.path == "/api/review-scope":
+                from . import review_scope
+                return self._json(review_scope.change(body.get("author"), body.get("keyword")))
+            if self.path == "/api/social-replies":
+                from . import social
+                return self._json({"enabled": social.configure(body.get("enabled"))})
+            if self.path == "/api/rules":
+                from . import user_rules
+                return self._json(user_rules.save(body))
             if self.path == "/api/chat":
                 conv = mod.say(body.get("conv"), body.get("text", ""), body.get("item"))
                 return self._json({"conv": conv})
