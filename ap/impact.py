@@ -91,7 +91,8 @@ def link(ev_key: str, ch: str, m: dict, aimed: bool = False) -> bool:
 _Q = sys.modules.setdefault("ap._impact_queue", types.SimpleNamespace(lock=threading.Lock(), pending={}))  # survives hot reloads
 _pending: dict[int, list[tuple]] = _Q.pending
 _lock = _Q.lock
-SETTLE_S = 2  # one ingest pass links a burst within the same second
+SETTLE_S = 45  # quiet window between Slack replies
+MAX_BATCH_S = 180  # continuous conversations still get attention
 THREAD_SETTLE_S = 600  # quiet in the thread before a draft to send is redone over it
 
 
@@ -105,7 +106,6 @@ def _enqueue(item_id: int, msg: tuple) -> None:
 
 
 def _drain(item_id: int) -> None:
-    time.sleep(SETTLE_S)
     failed = 0
     while True:
         with _lock:
@@ -113,6 +113,15 @@ def _drain(item_id: int) -> None:
             if not batch:
                 _pending.pop(item_id, None)
                 return
+        started = time.monotonic()
+        while not failed:
+            time.sleep(min(SETTLE_S, max(0, MAX_BATCH_S - (time.monotonic() - started))))
+            with _lock:
+                current = list(_pending[item_id])
+            stable = len(current) == len(batch)
+            batch = current
+            if stable or time.monotonic() - started >= MAX_BATCH_S:
+                break
         try:
             ev_id, user, text, ch, tts = batch[-1][:5]
             before = batch[0][5] if len(batch[0]) > 5 else None
@@ -129,6 +138,9 @@ def _drain(item_id: int) -> None:
         failed = 0
         with _lock:
             del _pending[item_id][:len(batch)]
+            if not _pending[item_id]:
+                del _pending[item_id]
+                return
 
 
 def _who(user: str | None) -> str:

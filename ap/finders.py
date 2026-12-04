@@ -36,14 +36,76 @@ SCHEMA = {"type": "object", "required": ["findings"], "properties": {"findings":
                    "suggestion": {"type": "string"}}}}}}
 
 
+def _review_slices(patch: bytes, target=32000):
+    """Keep file identity when splitting a large correctness pass. Preserve every changed line."""
+    groups, buffer = [], bytearray()
+    header, new_line = b"", None
+
+    def flush(continuation=False):
+        if buffer:
+            groups.append(bytes(buffer))
+            buffer.clear()
+        buffer.extend(header)
+        if new_line is not None:
+            marker = b" (continued line)" if continuation else b""
+            buffer.extend(b"@@ new-file line " + str(new_line).encode() + marker + b" @@\n")
+
+    for line in patch.splitlines(keepends=True):
+        file_start = line.startswith(b"diff --git ")
+        if file_start:
+            header, new_line = line[:target // 4].rstrip(b"\n") + b"\n", None
+        elif line.startswith(b"@@ "):
+            match = re.match(rb"@@ -\d+(?:,\d+)? \+(\d+)", line)
+            new_line = int(match[1]) if match else None
+
+        if buffer and len(buffer) + len(line) > target:
+            if file_start:
+                groups.append(bytes(buffer))
+                buffer.clear()
+            else:
+                flush()
+        remaining = memoryview(line)
+        while remaining:
+            count = min(target - len(buffer), len(remaining))
+            buffer.extend(remaining[:count])
+            remaining = remaining[count:]
+            if remaining:
+                flush(continuation=True)
+        if new_line is not None and line[:1] in (b"+", b" "):
+            new_line += 1
+    if buffer:
+        groups.append(bytes(buffer))
+    return groups
+
+
+def _bounded_correctness(wt, patch, context, item_id, cache_key):
+    findings = []
+    for i, group in enumerate(_review_slices(patch)):
+        key = f"{cache_key}:slice-v1:{i}"
+        part = db.kv_get(key)
+        if part is None:
+            prompt = (f"Review this part of the unified diff for correctness. The primary reviewer examines cross-file "
+                      f"behavior and the final verifier can read the full checkout. Cite concrete behavior visible "
+                      f"in the supplied patch. Return your structured findings.\nPR context: {context[:2000]}"
+                      f"\n<unified_diff>\n{group.decode(errors='replace')}\n</unified_diff>")
+            out = muse.call("ap-review-slice", prompt, cwd=str(wt), schema=SCHEMA, lane="review-correctness-slice",
+                            item_id=item_id, timeout=300, retries=0)
+            part = [{**f, "pass": "correctness"} for f in out["findings"]]
+            db.kv_set(key, part)
+        findings.extend(part)
+    return findings
+
+
 def run(wt: Path, diff_file: Path, context: str, item_id: int, passes: list[str] | None = None) -> list[dict]:
+    patch = diff_file.read_bytes()
+    patch_hash = hashlib.sha1(patch).hexdigest()[:12]
     passes = passes or CFG["quality"]["review_finder_passes"]
     if getattr(muse._prio, "hi", False) and passes == CFG["quality"]["review_finder_passes"]:
         passes = ["all"]  # delivering his own PR fixes: one combined pass (free-model throughput is the bottleneck)
     if muse._claude_route("review-all") and passes == CFG["quality"]["review_finder_passes"]:
         # on Opus the nine narrow passes are waste: one combined pass, plus a correctness-only pass
         # when the diff is big enough that one reading will skim it
-        big = diff_file.read_text(errors="ignore").count("\n") > 400
+        big = patch.count(b"\n") > 400
         passes = ["all"] + (["correctness"] if big else [])
 
     hi = bool(getattr(__import__("ap.muse", fromlist=["x"])._prio, "hi", False))
@@ -57,11 +119,18 @@ def run(wt: Path, diff_file: Path, context: str, item_id: int, passes: list[str]
                   f"The worktree at {wt} is checked out at the PR head. The unified diff is at {diff_file} "
                   f"(read it first). Line numbers you report are NEW-file line numbers.\n\n"
                   f"<pr_context>\n{context[:6000]}\n</pr_context>")
+        if len(patch) <= 14000:
+            prompt = prompt.replace("(read it first)", "(the complete patch is included below; use the file only if you need to revisit a specific hunk)")
+            prompt += "\n<unified_diff>\n" + patch.decode(errors="replace") + "\n</unified_diff>"
         try:
-            ck = f"finder:{item_id}:{name}:{hashlib.sha1(diff_file.read_bytes()).hexdigest()[:12]}"
+            ck = f"finder:{item_id}:{name}:{patch_hash}"
             hit = db.kv_get(ck)
             if hit is not None:  # same diff already reviewed by this pass (survives restarts)
                 return hit
+            if name == "correctness" and len(patch) > 32000 and muse._claude_route("review-correctness-slice"):
+                res = _bounded_correctness(wt, patch, context, item_id, ck)
+                db.kv_set(ck, res)
+                return res
             own = getattr(muse._prio, "hi", False) or db.q1("SELECT 1 FROM items WHERE id=? AND kind IN ('TASK','INCIDENT','IDEA','CI','COMMENTS')", item_id)
             lane = f"review-own-{name}" if own else f"review-{name}"  # own PRs: Sonnet finders, Opus verifies after
             out = muse.call("ap-review", prompt, cwd=str(wt), schema=SCHEMA, lane=lane, item_id=item_id,
@@ -71,20 +140,23 @@ def run(wt: Path, diff_file: Path, context: str, item_id: int, passes: list[str]
             return res
         except Exception as e:
             from . import claude
-            if isinstance(e, (claude.BudgetExhausted, claude.ClaudeLimited)):
+            from .freshness import DispatchDeferred
+            if isinstance(e, (claude.BudgetExhausted, claude.ClaudeLimited, DispatchDeferred)):
                 raise  # a pause, not a verdict: the stage waits instead of counting a failure
             log("finder pass failed", pass_=name, err=str(e)[:200])
             return None
 
+    from contextvars import copy_context
     with ThreadPoolExecutor(max_workers=len(passes), thread_name_prefix="finder") as ex:
-        results = list(ex.map(one, passes))  # a raised pause propagates out of map()
+        jobs = [ex.submit(copy_context().run, one, name) for name in passes]
+        results = [job.result() for job in jobs]
     failed = [p for p, r in zip(passes, results) if r is None]
     found = [f for r in results if r for f in r]
-    if failed and not found:
+    if failed and (not found or item_id and db.q1("SELECT 1 FROM items WHERE id=? AND kind='REVIEW'", item_id)):
         # 'no findings' is a verdict only when every pass read the diff (2026-10-01: #378, schools#973, the combined
         # pass timed out, the correctness pass found nothing, and he was told it could be approved). The retry reruns
         # only the failed passes: the others are cached per diff
-        raise RuntimeError(f"finder pass failed ({', '.join(failed)}) and the rest found nothing: not declaring it clean")
+        raise RuntimeError(f"finder pass failed ({', '.join(failed)}) before the review was complete: not declaring it clean")
     # read-only lanes must not leave traces in the worktree (defense in depth)
     from .core import run as sh
     sh(["git", "-C", str(wt), "checkout", "--", "."])

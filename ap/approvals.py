@@ -265,6 +265,28 @@ def execute(kind: str, p: dict, ask_ts: str | None = None) -> dict:
     raise ValueError(kind)
 
 
+def restore_rejected_send(it):
+    """Restore a definitely rejected Slack post for a new console approval, without rewriting or sending it."""
+    with db.tx():
+        case = db.item(it["id"])
+        if not case or case["status"] != "blocked":
+            return False
+        a = db.q1("SELECT * FROM artifacts WHERE item_id=? AND kind='approval' ORDER BY id DESC LIMIT 1", case["id"])
+        if not a or a["outcome"] != "failed" or a["created_at"] < now() - 7 * 86400:
+            return False
+        meta = json.loads(a["content"])
+        error = json.loads(a["outcome_data"] or "{}").get("err", "")
+        if meta.get("kind") != "slack_send" or meta.get("keep_status") or not re.search(
+                r"chat\.postMessage: (?:invalid_auth|token_revoked|not_authed)(?:\s|$)", error):
+            return False
+        # An empty Slack reference makes this a console-only approval. An old reaction cannot authorize the retry.
+        meta.update(thread_ts=None, seen_reply="0", stale_reactions=[], restored_from=a["id"])
+        db.add_artifact(case["id"], "approval", "", json.dumps(meta, ensure_ascii=False))
+        db.update_item(case["id"], status="awaiting_approval", attempts=0, last_error=None,
+                       data={"blocked_reason": None, "needs_you": True})
+        return True
+
+
 def decide_local(art_id: int, decision: str, text: str = "") -> str:
     """An ask answered in the console app instead of with a reaction in Slack. Same effects as the
     Slack path; an approval reaches the guard marked local, and the guard asks for his Touch ID before it sends.
@@ -672,6 +694,8 @@ def _review_by_policy(a, meta: dict, it: dict) -> None:
         return
     from .guardcall import GuardDenied
     try:
+        if not reviews.verified_payload(it, p):
+            return supersede(a, meta, site.t("Review evidence is being checked", "Se está verificando la revisión"))
         res = reviews._send_review(p)
     except GuardDenied as e:
         supersede(a, meta, site.t("the guard would not let it post: rewriting it", "el guard no la dejó publicar: la reescribo"))
@@ -817,7 +841,10 @@ def poll() -> int:
             db.add_signal("approval", {"outcome": outcome, "kind": meta["kind"], "payload": meta["payload"]}, it["id"], a["id"])
             sent_pair = db.q1("SELECT data FROM signals WHERE kind='style_pair' AND item_id=? ORDER BY id DESC", it["id"])
             _approved_effects(it, meta, json.loads(sent_pair["data"]).get("sent", "") if sent_pair else meta["payload"].get("text", ""))
-            db.update_item(it["id"], status=it["data"].get("after_approval", "done"), note=why, data={"needs_you": False})
+            after = it["data"].get("after_approval", "done")
+            if it["kind"] == "REPLY" and after == "done":
+                after = "dropped"
+            db.update_item(it["id"], status=after, note=why, data={"needs_you": False})
             from . import dm
             dm.close_case_thread(db.item(it["id"]), why)
             continue

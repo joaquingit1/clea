@@ -6,3 +6,5 @@ For each kept finding write the comment EXACTLY in {{user}}'s review voice (rule
 
 REVIEW VOICE OF {{user}} (mandatory):
 {{STYLE_REVIEW}}
+
+For every kept inline comment, list the candidate IDs, concrete impact, the counterexample or guard you checked, and an exact quote with its path and starting line at the reviewed commit. For a claim about a pinned dependency, cite its implementation with the repository, full commit SHA, path, line and exact quote. Explicitly account for every dropped candidate and its reason. The final wording and line must match the evidence.

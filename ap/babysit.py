@@ -50,6 +50,11 @@ def _managed(repo: str, n: int) -> bool:
 
 
 def _needs(kind: str, repo: str, n: int, pr: dict, extra: dict) -> None:
+    from . import freshness
+    if db.is_live():
+        from . import pr_activity
+        if not freshness.recent(pr_activity.qualify(repo, [pr])[n]):
+            return
     key = f"{kind.lower()}:{repo}#{n}"
     if db.open_item_for_thread(key):
         return
@@ -58,7 +63,7 @@ def _needs(kind: str, repo: str, n: int, pr: dict, extra: dict) -> None:
             "start_sha": pr["headRefOid"]}
     status = "ci_fix" if kind == "CI" else "comments_triage"
     iid = db.create_item(kind, status, f"{kind.lower()} {repo}#{n}: {pr['title'][:70]}", key, repo=repo, pr=n,
-                         urgency=2, data={"parts": [part], "cur": 0, "plan": {"title": pr["title"]}, **extra})
+                         urgency=2, data={"source_updated_at": pr.get("updatedAt"), "parts": [part], "cur": 0, "plan": {"title": pr["title"]}, **extra})
     db.x("INSERT OR IGNORE INTO branches VALUES(?,?,?,?)", repo, pr["headRefName"], iid, now())
     log(f"babysit: {kind} item", item=iid, repo=repo, pr=n)
 
@@ -73,13 +78,36 @@ def _check_rollup(pr: dict) -> tuple[bool, bool, bool]:
 
 def run_once() -> dict:
     stats = {"prs": 0, "merged": 0, "items": 0}
-    own = {(r["repo"], r["number"]): json.loads(r["data"]) for r in db.q("SELECT * FROM prs WHERE own=1")}
+    from . import freshness
+    own = {(r["repo"], r["number"]): json.loads(r["data"]) for r in db.q("SELECT * FROM prs WHERE own=1")
+           if not db.is_live() or freshness.recent(json.loads(r["data"]).get("updatedAt"))}
+    unavailable = set()
+    if db.is_live():
+        from . import pr_activity
+        for repo in CFG["repos"]:
+            group = [p for (r, _), p in own.items() if r == repo]
+            try:
+                dates = pr_activity.qualify(repo, group)
+            except Exception as exc:
+                unavailable.update(key for key in own if key[0] == repo)
+                log("babysit: GitHub activity unavailable", repo=repo, error=type(exc).__name__)
+                continue
+            for number, activity in dates.items():
+                if not freshness.recent(activity):
+                    del own[(repo, number)]
+                    db.x("UPDATE prs SET own=3 WHERE repo=? AND number=? AND own=1", repo, number)
+    from concurrent.futures import ThreadPoolExecutor
     full = {}
-    for (repo, n) in own:
-        try:
-            full[(repo, n)] = gh.pr_view(repo, n)
-        except Exception as e:
-            log("babysit: view failed", repo=repo, pr=n, err=str(e)[:160])
+    # Only metadata reads run concurrently. Merge ordering and PR actions retain their original order.
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="github-state") as executor:
+        pending = {key: executor.submit(gh.pr_view, *key) for key in own if key not in unavailable}
+        for (repo, n), future in pending.items():
+            try:
+                full[(repo, n)] = future.result()
+                from . import pr_context
+                pr_context.remember(repo, n, full[(repo, n)])
+            except Exception as e:
+                log("babysit: view failed", repo=repo, pr=n, err=str(e)[:160])
     merge_order.refresh(full, unread=set(own) - set(full))
     _READY_TOLD.clear()
     for (repo, n), pr in full.items():
@@ -125,8 +153,11 @@ def _one(repo: str, n: int, pr: dict, stats: dict) -> None:
     # 2. review threads: every unresolved thread whose last word isn't the user's is work
     #    (his rule: never leave unresolved CodeRabbit threads on his PRs); plus new conversation
     #    comments from humans (cursor-based)
-    threads = gh.unresolved_threads(repo, n, CFG["self_github"])
-    issue_cs = [c for c in gh.issue_comments(repo, n) if c["user"]["login"] != CFG["self_github"]
+    from . import freshness
+    threads = [t for t in gh.unresolved_threads(repo, n, CFG["self_github"])
+               if not db.is_live() or freshness.recent(t.get("updated_at"))]
+    issue_cs = [c for c in gh.issue_comments(repo, n) if (not db.is_live() or freshness.recent(c.get("updated_at") or c.get("created_at")))
+                and c["user"]["login"] != CFG["self_github"]
                 and not any(b in c["user"]["login"].lower() for b in ("vercel", "github-actions", "coderabbit"))]
     if "last_comment_id" not in st:
         st["last_comment_id"] = max([c["id"] for c in issue_cs], default=0)
@@ -452,14 +483,16 @@ def comments_reply(it: dict) -> None:
     schema = {"type": "object", "required": ["replies"], "properties": {"replies": {"type": "array", "items": {
         "type": "object", "required": ["comment_id", "text"], "properties": {
             "comment_id": {"type": "integer"}, "text": {"type": "string"}}}}}}
-    drafts = muse.call("ap-draft", f"Draft {site.first_name()}'s reply to each actionable review comment on his PR. Fixed ones: "
+    from . import skills
+    rules = skills.pack("review") if site.feature("personal_skills") else ""
+    drafts = muse.call("ap-draft", rules + f"\n\nCheck the cited code in this checkout. Draft {site.first_name()}'s reply to each actionable review comment on his PR. Fixed ones: "
                        f"open flat on the substance and point to the fix commit {head}"
                        + site.own(" (\"si, era eso: ...\" / \"tenes razon, era eso...\"; never 'buen catch')", "")
                        + ". Dismissed ones: a short question-framed defense with the reason. Questions: answer. "
                        + site.own("Lowercase, no ¿, no code blocks.", "Lowercase, no code blocks.")
                        + f"\nComments: {(d / 'comments.json').read_text()[:8000]}\n"
                        f"Verification: {(d / 'comments-verify.json').read_text()[:8000] if (d / 'comments-verify.json').exists() else ''}",
-                       cwd=READ_ROOT, schema=schema, lane="draft-comments", item_id=it["id"])
+                       cwd=part["wt"], schema=schema, lane="draft-comments", item_id=it["id"])
     by_id = {c["id"]: c for c in it["data"].get("comments", [])}
     replies = [{"comment_id": r["comment_id"], "text": r["text"], "user": by_id.get(r["comment_id"], {}).get("user"),
                 "reply_to": by_id.get(r["comment_id"], {}).get("reply_to"),

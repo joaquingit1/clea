@@ -60,6 +60,9 @@ def retry(item_id: int, text: str = "", by: str = BY) -> str:
     it = db.item(item_id)
     if not it or it["status"] != "blocked":
         raise ValueError(site.t("that case is not stuck", "ese caso no está trabado"))
+    from . import approvals
+    if not text.strip() and approvals.restore_rejected_send(it):
+        return site.t("Ready for your approval", "Listo para tu aprobación")
     stage = _blocked_stage(it)
     data = {"blocked_reason": None, "fix_rounds": 0, "needs_you": False}
     if it["data"].get("parts"):

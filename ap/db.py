@@ -82,6 +82,24 @@ CREATE TABLE IF NOT EXISTS console_msgs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, conv TEXT, role TEXT, text TEXT, at INTEGER, item_id INTEGER, meta TEXT);
 CREATE INDEX IF NOT EXISTS console_msgs_conv ON console_msgs(conv, id);
 
+CREATE INDEX IF NOT EXISTS calls_item ON calls(item_id);
+CREATE INDEX IF NOT EXISTS calls_tier_at ON calls(tier,at);
+CREATE INDEX IF NOT EXISTS calls_at ON calls(at);
+CREATE INDEX IF NOT EXISTS transitions_item ON transitions(item_id);
+CREATE INDEX IF NOT EXISTS events_item ON events(item_id);
+CREATE INDEX IF NOT EXISTS events_thread_ts ON events(channel,thread_ts,ts);
+CREATE INDEX IF NOT EXISTS artifacts_item_kind ON artifacts(item_id,kind);
+CREATE TABLE IF NOT EXISTS scan_reservations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, usd REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS model_usage (
+  call_id INTEGER PRIMARY KEY, uncached_input INTEGER, cache_write INTEGER, cache_read INTEGER);
+
+CREATE TABLE IF NOT EXISTS decision_log (
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
+  event_id INTEGER, item_id INTEGER, call_id INTEGER, n INTEGER NOT NULL DEFAULT 1);
+CREATE INDEX IF NOT EXISTS decision_log_at ON decision_log(at);
+CREATE INDEX IF NOT EXISTS decision_log_item ON decision_log(item_id,id);
+
 CREATE TABLE IF NOT EXISTS scan_files (
   repo TEXT, path TEXT, blob TEXT, scanned_at INTEGER, lanes TEXT, findings INTEGER, PRIMARY KEY(repo, path));
 CREATE TABLE IF NOT EXISTS scan_findings (
@@ -245,6 +263,8 @@ def create_item(kind: str, status: str, title: str, thread_key: str, *, repo=Non
             " VALUES(?,?,?,?,?,?,?,?,?,?)", kind, status, title, thread_key, repo, pr, urgency,
             json.dumps(data or {}, ensure_ascii=False), t, t)
     x("INSERT INTO transitions VALUES(?,?,?,?,?)", iid, "", status, t, note)
+    from . import audit
+    audit.decision("case", "opened" if status not in TERMINAL else "closed_at_intake", item=iid)
     return iid
 
 
@@ -288,6 +308,11 @@ def update_item(item_id: int, *, status: str | None = None, note: str = "", data
     it = item(item_id)
     if it is None:
         return
+    if is_live() and it["status"] in TERMINAL and status and status not in TERMINAL:
+        from . import freshness
+        candidate = {**it, "data": {**it["data"], **(data or {})}}
+        if not freshness.recent(freshness.source_time(candidate)):
+            return
     if status and status != it["status"] and it["status"] in TERMINAL:
         # any change, even to another terminal status: a stage finishing late turned a linked-to-PR "done" into "dropped",
         # and closing.py never closes the ticket of a dropped case
@@ -353,7 +378,7 @@ def claim_next(statuses: list[str], worker: str, stale_s: int = 900, kinds: list
     marks = ",".join("?" * len(statuses))
     kind_sql = f" AND kind IN ({','.join('?' * len(kinds))})" if kinds else ""
     if urgent_only:
-        kind_sql += f" AND (urgency>=3 OR status NOT IN ({','.join('?' * len(urgent_only))}))"
+        kind_sql += f" AND (urgency>=3 OR (kind='REVIEW' AND json_extract(data,'$.review_requested')=1) OR status NOT IN ({','.join('?' * len(urgent_only))}))"
     filters = [*(kinds or []), *(urgent_only or [])]
     live = running_here()
     live_sql = f" AND id NOT IN ({','.join('?' * len(live))})" if live else ""
@@ -417,6 +442,8 @@ def record_call(tier: str, lane: str, item_id: int | None, ok: bool, dur_s: floa
       "ON CONFLICT(day,tier) DO UPDATE SET calls=calls+1, usd=usd+excluded.usd, "
       "in_tok=in_tok+excluded.in_tok, out_tok=out_tok+excluded.out_tok",
       today(), tier, usd, in_tok, out_tok)
+    from . import audit
+    audit.decision("model", "completed" if ok else "failed", item=item_id, call=row)
     try:  # Langfuse mirror (v1 parity); never blocks or fails the call
         from . import trace
         trace.record(tier, lane, item_id=item_id, ok=ok, dur_s=dur_s, in_tok=in_tok, out_tok=out_tok, usd=usd, note=note)

@@ -341,7 +341,21 @@ def ensure_loop() -> None:
 
 def poll() -> int:
     """One check (the running loop sleeps between iterations; see ensure_loop)."""
-    return _poll_once()
+    if now() < getattr(_S, "retry_at", 0):
+        return 0
+    try:
+        result = _poll_once()
+    except (OSError, TimeoutError) as exc:
+        _S.failure_count = min(getattr(_S, "failure_count", 0) + 1, 7)
+        delay = min(120, 2 ** _S.failure_count)
+        _S.retry_at = now() + delay
+        from . import audit
+        audit.decision("retry", "chat_transport_backoff")
+        log("chat poll backing off", error=type(exc).__name__, seconds=delay)
+        return 0
+    _S.failure_count = 0
+    _S.retry_at = 0
+    return result
 
 
 def _poll_once() -> int:

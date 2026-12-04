@@ -7,13 +7,22 @@ import json
 import re
 from pathlib import Path
 
-from . import approvals, claude, db, finders, gh, outbound, site, worktree
+from . import review_quality, approvals, claude, db, finders, gh, outbound, site, worktree
 from .core import CFG, item_dir, log, now
 
 VERIFY_SCHEMA = {"type": "object", "required": ["comments", "body", "dropped"], "properties": {
-    "comments": {"type": "array", "items": {"type": "object", "required": ["path", "line", "body", "severity"],
+    "comments": {"type": "array", "items": {"type": "object", "required": ["path", "line", "body", "severity", "candidate_ids", "proof"],
                  "properties": {"path": {"type": "string"}, "line": {"type": "integer"},
                                 "body": {"type": "string"}, "severity": {"type": "string"},
+                                "proof": {"type": "object", "required": ["path", "line", "quote", "impact", "countercheck"],
+                                          "properties": {"path": {"type": "string"}, "line": {"type": "integer"},
+                                                         "quote": {"type": "string"}, "impact": {"type": "string"},
+                                                         "countercheck": {"type": "string"},
+                                                         "dependencies": {"type": "array", "items": {"type": "object",
+                                                             "required": ["repo", "sha", "path", "line", "quote"],
+                                                             "properties": {k: {"type": "integer" if k == "line" else "string"} for k in
+                                                                            ("repo", "sha", "path", "line", "quote")}}}}},
+
                                 "candidate_ids": {"type": "array", "items": {"type": "integer"}}}}},
     "body": {"type": "string"},
     "dropped": {"type": "array", "items": {"type": "object", "properties": {
@@ -44,6 +53,12 @@ def is_spec(title: str, body: str = "") -> bool:
 
 
 def prepare(it: dict) -> None:
+    # Keep checkout creation close to the single review finder that consumes them.
+    prepared = db.q1("SELECT count(*) AS n, count(CASE WHEN urgency>=3 OR json_extract(data,'$.review_requested')=1 THEN 1 END) AS priority FROM items WHERE kind='REVIEW' "
+                     "AND status IN ('review_find','review_verify','review_post')")
+    priority = it.get("urgency", 0) >= 3 or it["data"].get("review_requested")
+    if prepared["n"] >= 3 and (not priority or prepared["priority"] >= 3):
+        return db.update_item(it["id"], next_run_in=180)
     repo, n = it["repo"], it["pr"]
     pr = gh.pr_view(repo, n)
     me = CFG["self_github"]
@@ -99,7 +114,26 @@ def prepare(it: dict) -> None:
     db.update_item(it["id"], status="review_find", data=data)
 
 
+def _current_review(it: dict) -> bool:
+    target = gh.review_target(it["repo"], it["pr"])
+    state = target.get("state")
+    if state in ("CLOSED", "MERGED"):
+        from . import audit
+        audit.decision("skip", "review_closed", item=it["id"])
+        db.update_item(it["id"], status="dropped", note=f"GitHub: PR {state} before review")
+        return False
+    if state != "OPEN" or not target.get("headRefOid"):
+        db.update_item(it["id"], next_run_in=300, note=site.t("Waiting for GitHub to confirm the revision", "Esperando la revisión actual de GitHub"))
+        return False
+    if target["headRefOid"] != it["data"].get("head_sha"):
+        db.update_item(it["id"], status="review_prepare", next_run_in=0, note=site.t("GitHub revision changed before review", "El PR cambió antes de la revisión"))
+        return False
+    return True
+
+
 def find(it: dict) -> None:
+    if not _current_review(it):
+        return
     d = item_dir(it["id"])
     cands = finders.run(Path(it["data"]["wt"]), d / ("delta.patch" if it["data"].get("since_sha") else "diff.patch"),
                         (d / "context.md").read_text() + "\n\nExisting comments (do not repeat):\n"
@@ -219,45 +253,9 @@ def _voice_hints(it: dict) -> str:
                if nick else " No approved nickname for this author: do not greet anyone by name."))
 
 
-VARY = {"type": "object", "required": ["body", "comments"], "properties": {
-    "body": {"type": "string"}, "comments": {"type": "array", "items": {"type": "string"}}}}
-
-
-def _vary(it: dict, out: dict) -> dict:
-    """Deterministic check, one cheap rewrite only when it fails: comments of one review never share an opening and
-    the body does not repeat a recent opening. Only the openings change; the findings stay word for word."""
-    bodies, _ = _recent_openers()
-    firsts = [_opener(c["body"]) for c in out["comments"]]
-    dup = len(firsts) != len(set(firsts)) or (_opener(out["body"], 4) in bodies)
-    if not dup:
-        return out
-    nick = _nickname(it)
-    try:
-        r = claude.lean("review_verify", "Rewrite how each comment and the body START so that no two comments open the same way and "
-                        f"the body does not open like any of these recent ones (nor a near variant): {bodies}. Each comment keeps "
-                        "its finding, symbols and question; adjust the rest of the sentence so it reads naturally with the new "
-                        "opening (grammar must stay right). "
-                        + site.own("Openers to choose from: 'puede ser que...?', 'lo dejaste asi a "
-                                   "proposito?', 'una duda: ...?', 'qué pasa si...?', 'no habria que...?', 'ojo que..., no?', 'acá... no "
-                                   "deberia...?', 'capaz conviene...'. Lowercase, no opening ¿, rioplatense Spanish, never English. ",
-                                   "Openers to choose from: 'could it be that...?', 'was this on purpose?', 'one question: "
-                                   "...?', 'what happens if...?', 'shouldn't we...?', 'careful here..., right?', 'might be "
-                                   "worth...'. Keep the language the comments are already written in. ")
-                        + (f"The body opens by greeting the author as '{nick}' (e.g. "
-                           + site.own(f"'buen laburo {nick}!', 'muy buena esta {nick}!'", f"'nice work {nick}!', 'good one {nick}!'")
-                           + "), the only allowed name. " if nick else "Greet no one by name. ")
-                        + f"\nBODY: {out['body']}\nCOMMENTS:\n" + "\n".join(f"{i}. {c['body']}" for i, c in enumerate(out["comments"])),
-                        model="sonnet", cwd=it["data"]["wt"], schema=VARY, tools=(), item_id=it["id"], timeout=180)
-        if len(r.get("comments") or []) == len(out["comments"]):
-            out = {**out, "body": r["body"] or out["body"],
-                   "comments": [{**c, "body": nb or c["body"]} for c, nb in zip(out["comments"], r["comments"])]}
-            log("review: openings varied", item=it["id"])
-    except Exception as e:
-        log("review: vary failed, keeping the draft", item=it["id"], err=str(e)[:120])
-    return out
-
-
 def verify(it: dict) -> None:
+    if not _current_review(it):
+        return
     d = item_dir(it["id"])
     prompt = (f"PR {it['repo']}#{it['pr']} ({it['data'].get('url')}). Worktree (read-only) at the PR head: "
               f"{it['data']['wt']}. Unified diff: {d / 'diff.patch'}. PR context: {d / 'context.md'}. "
@@ -273,31 +271,41 @@ def verify(it: dict) -> None:
         repo, n = it["repo"], it["pr"]
         db.update_item(it["id"], data={"wt": str(worktree.for_pr_review(repo, n, it["data"]["head_sha"]))})
         it = db.item(it["id"])
+    prior = it["data"].get("quality_error") or {}
+    if prior.get("head") == it["data"]["head_sha"]:
+        prompt += "\nYour previous evidence check failed: " + prior["reason"] + ". Correct it or explicitly drop the candidate."
     prompt += _voice_hints(it)
     out = claude.lean("review_verify", prompt, cwd=it["data"]["wt"], schema=VERIFY_SCHEMA,
                       add_dirs=(str(d), site.root()), item_id=it["id"],
                       urgent=it["urgency"] >= 3)
-    out = _vary(it, out)
     anchors = finders.diff_right_lines((d / "diff.patch").read_text())
     delta = (finders.diff_right_lines((d / "delta.patch").read_text())
              if it["data"].get("since_sha") and (d / "delta.patch").exists() else None)
-    comments, orphans = [], []
+    candidates = json.loads((d / "candidates.json").read_text())
+    try:
+        if delta is not None:
+            anchors = {path: lines & delta.get(path, set()) for path, lines in anchors.items()}
+        review_quality.validate(out, candidates, anchors, it["data"]["wt"], it["data"]["head_sha"])
+    except ValueError as exc:
+        head = it["data"]["head_sha"]
+        repeated = prior.get("head") == head
+        note = site.t("Review evidence could not be verified", "La evidencia de la revisión no pasó el control")
+        db.update_item(it["id"], status="blocked" if repeated else "review_verify", next_run_in=0,
+                       note=note, data={"quality_error": {"head": head, "reason": str(exc)},
+                                        "blocked_reason": note if repeated else None})
+        return
+    comments = []
     for c in out["comments"]:
-        if delta is not None and c["line"] not in delta.get(c["path"], set()):
-            # a follow-up comments only on what changed since his review: the rest he already reviewed
-            out["dropped"].append({"id": -1, "reason": f"follow-up: {c['path']}:{c['line']} unchanged since his review"})
-        elif c["line"] in anchors.get(c["path"], set()):
-            comments.append({"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]})
-        else:
-            orphans.append(f"{c['path']}:{c['line']}: {c['body']}")
-    if not comments and not orphans:
+        comments.append({"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]})
+    if not comments:
         # every candidate fell at verification: a clean review, not an ask to post an empty one (10-15: #852 asked him
         # to submit '0 comentarios, sin approve' on schools#1077, read as a duplicate of the review he had just sent)
         return _clean(it, out["body"])
-    body = out["body"] + ("\n\n" + "\n".join(orphans) if orphans else "")
-    (d / "review.json").write_text(json.dumps({"body": body, "comments": comments, "dropped": out["dropped"]},
+    body = out["body"]
+    receipt = review_quality.stamp(it["repo"], it["pr"], it["data"]["head_sha"], body, comments)
+    (d / "review.json").write_text(json.dumps({"body": body, "comments": comments, "evidence": out["comments"], "dropped": out["dropped"]},
                                               ensure_ascii=False, indent=1))
-    db.update_item(it["id"], status="review_post", data={"kept": len(comments) + len(orphans),
+    db.update_item(it["id"], status="review_post", data={"quality_error": None, "review_stamp": receipt, "kept": len(comments),
                                                           "dropped": len(out["dropped"])})
 
 
@@ -322,8 +330,19 @@ def post(it: dict) -> None:
                                             f"{len(rv['comments'])} comentario{'s' if len(rv['comments']) != 1 else ''}, sin approve: {top}")})
     payload = {"repo": it["repo"], "pr": it["pr"], "head_sha": read, "moved": moved, "body": rv["body"], "comments": rv["comments"]}
     if CFG.get("reviews", {}).get("post_comment_only"):
+        if not _current_review(it) or not verified_payload(it, payload):
+            return
         return _post_now(it, payload)
     approvals.request(it["id"], "github_review", payload, "review_verify")
+
+
+def verified_payload(it, payload):
+    expected = review_quality.stamp(payload["repo"], payload["pr"], payload["head_sha"], payload["body"], payload["comments"])
+    if it["data"].get("review_stamp") == expected:
+        return True
+    status = "review_verify" if (item_dir(it["id"]) / "candidates.json").exists() else "review_prepare"
+    db.update_item(it["id"], status=status, next_run_in=0, note=site.t("Verify the exact comment and evidence before posting", "Verificar el texto exacto y sus pruebas antes de publicar"))
+    return False
 
 
 def _send_review(p: dict) -> dict:

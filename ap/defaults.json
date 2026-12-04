@@ -73,7 +73,8 @@
  "greenlight": {"approve_reactions": ["white_check_mark", "+1", "thumbsup"], "reject_reactions": ["x", "-1", "thumbsdown"]},
  "pr_babysit": {"nudge_unreviewed_after_min": 30, "mac_notify": true},
 
- "features": {
+ "routine_routing": {"enabled": false},
+  "features": {
   "telemetry": false,
   "closing": false,
   "alerts": true,

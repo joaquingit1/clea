@@ -2,7 +2,7 @@
 laptop downtime), and nightly.
 
 Sources, each reconciled against current state before becoming an item:
-  slack    14 days of his channels + threads + DMs + mentions: unanswered asks to him,
+  slack    recent activity of his channels + threads + DMs + mentions: unanswered asks to him,
            promises he made, in-fence incidents nobody owns
   github   unresolved review threads on his open PRs (the comment cursor baselines history,
            so unresolved old threads come from here)
@@ -11,24 +11,30 @@ Sources, each reconciled against current state before becoming an item:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
 from pathlib import Path
 
-from . import bridge, context, cover, db, gh, muse, site, slack
+from . import bridge, context, cover, db, freshness, gh, muse, prefilter, site, slack
 from .core import CFG, V1, log, now
 
-DAYS = 14
+DAYS = 7
+
+
+def _slack_candidate(message):
+    text = message.get("text") or ""
+    return not prefilter.from_message(message, "") and not prefilter.conversational(text)
 
 
 def _since() -> float:
-    """Two weeks back, or where this install's intake starts when that is later (site.intake_since)."""
+    """One week back, or where this install's intake starts when that is later (site.intake_since)."""
     return max(time.time() - DAYS * 86400, site.intake_since())
 
 
-def _slack_corpus() -> str:
-    oldest = f"{_since():.6f}"
+def _slack_corpus(since, failures) -> str:
+    oldest = f"{since:.6f}"
     chans = {c: slack.channel_name(c).lstrip("#")
              for c in (CFG.get("team_channel"), CFG.get("pr_channel"), *CFG.get("watched_channels", [])) if c}
     me, team = CFG["self_user_id"], set(CFG.get("team_members", {})) - {"_note"}
@@ -39,11 +45,12 @@ def _slack_corpus() -> str:
         try:
             msgs = slack.history(ch, oldest, pages=8)
         except Exception as e:
+            failures.append(ch)
             log("backfill: history failed", ch=ch, err=str(e)[:120])
             continue
         lines = []
         for m in msgs:
-            if not slack.is_human(m):
+            if not slack.is_human(m) or not _slack_candidate(m):
                 continue
             text = m.get("text") or ""
             lines.append(f"[{ch}:{m['ts']}] {slack.user_name(m.get('user'))}{mine if m.get('user') == me else ''}: "
@@ -60,11 +67,13 @@ def _slack_corpus() -> str:
     mentions, self_dm = [], CFG["self_dm_channel"]
     for qy in queries:
         try:
-            ms = slack.search(f"{qy} -in:<#{self_dm}> after:{time.strftime('%Y-%m-%d', time.localtime(_since()))}", count=100)
+            ms = slack.search(f"{qy} -in:<#{self_dm}> after:{time.strftime('%Y-%m-%d', time.localtime(since))}", count=100)
         except Exception:
+            failures.append(qy)
             continue
-        ms = [m for m in ms if (m.get("channel") or {}).get("id") != self_dm]
-        mentions.append((qy, ms))
+        ms = [m for m in ms if ((CFG.get("slack") or {}).get("scan_dms", True) or not ((m.get("channel") or {}).get("id") or "").startswith("D")) and _slack_candidate(m) and float(m["ts"]) >= since and (m.get("channel") or {}).get("id") != self_dm]
+        if ms:
+            mentions.append((qy, ms))
         for m in ms:
             ch, _, root = context._slack_ref(m.get("permalink", ""))
             if ch:
@@ -73,12 +82,13 @@ def _slack_corpus() -> str:
         try:
             rs = slack.replies(ch, ts)
         except Exception:
+            failures.append((ch, ts))
             continue
         if len(rs) < 2:
             continue
         out.append(f"## thread {ch}:{ts}\n" + "\n".join(
             f"[{ch}:{r['ts']}] {slack.user_name(r.get('user'))}{mine if r.get('user') == me else ''}: "
-            f"{slack.render(r.get('text'))[:500]}" for r in rs[:1] + rs[1:][-40:]))
+            f"{slack.render(r.get('text'))[:500]}" for r in rs[:1] + rs[1:][-40:] if freshness.recent(r.get("ts"))))
     for qy, ms in mentions:
         out.append(f"## mentions ({qy})\n" + "\n".join(
             f"[{(m.get('channel') or {}).get('id')}:{m['ts']}] #{(m.get('channel') or {}).get('name')} "
@@ -87,12 +97,24 @@ def _slack_corpus() -> str:
 
 
 def slack_sweep() -> int:
-    corpus = _slack_corpus()
+    started = now()
+    last = db.kv_get("backfill_slack_through", 0)
+    failures = []
+    corpus = _slack_corpus(max(_since(), last - 3600 if last else started - 48 * 3600), failures)
+    if not corpus.strip():
+        if not failures:
+            db.kv_set("backfill_slack_through", started)
+        return 0
+    fingerprint = hashlib.sha256(json.dumps([corpus, CFG.get("domain_fence"), site.marker()]).encode()).hexdigest()
+    if db.kv_get("backfill_slack_fingerprint") == fingerprint:
+        if not failures:
+            db.kv_set("backfill_slack_through", started)
+        return 0
     open_items = "\n".join(f"- {r['kind']}: {r['title']}" for r in db.q(
         "SELECT kind, title FROM items WHERE status NOT IN ('done','dropped','expired','failed')"))
     schema = {"type": "object", "required": ["missing"], "properties": {"missing": context.MISSING}}
-    prompt = (f"Two weeks of {site.first_name()}'s Slack (he is marked {site.marker()}; refs are [channel:ts]). Find everything still "
-              f"PENDING for him as of now: questions or requests addressed to him or his squad with no answer from him "
+    prompt = (f"Recent engineering reports from {site.first_name()}'s Slack (he is marked {site.marker()}; refs are [channel:ts]). Find everything still "
+              f"PENDING product, bug, feature or incident work. Ignore conversation and routine PR status. Look for concrete requests addressed to him or his squad with no answer from him "
               "afterwards, things he promised" + site.own(" (\"lo miro\", \"mañana lo hago\", \"le pido a X\")", "") + " with no sign they "
               f"happened, in-fence incidents or bugs reported that nobody closed, decisions waiting on him. Read the "
               f"LATER messages (an ask's whole thread is under '## thread <channel>:<root ts>'): if it was answered, "
@@ -102,7 +124,11 @@ def slack_sweep() -> int:
               f"Fence: {CFG['domain_fence']}\n\nAlready tracked (do not repeat):\n{open_items}\n\n{corpus}")
     out = muse.call("ap-investigate", prompt, cwd=site.primary_path(), schema=schema, lane="backfill",
                     timeout=2400)
-    return context.create_missing(out["missing"], "backfill")
+    made = context.create_missing(out["missing"], "backfill")
+    db.kv_set("backfill_slack_fingerprint", fingerprint)
+    if not failures:
+        db.kv_set("backfill_slack_through", started)
+    return made
 
 
 def github_unresolved() -> int:
@@ -140,6 +166,15 @@ def jira_sweep() -> int:
     except Exception as e:
         log("backfill: jira failed", err=str(e)[:300])
         db.add_signal("backfill_source_failed", {"source": "jira", "err": str(e)[:300]})
+        return 0
+    def pending(i):
+        tk = f"jira:{i['key']}"
+        text = f"{i['key']} {i.get('summary')}\n{i.get('description', '')}"
+        return not (db.open_item_for_thread(tk) or db.q1(
+            "SELECT 1 FROM items WHERE thread_key=? AND ((status='done' AND json_extract(data,'$.linked_prs') LIKE '%pr_url%') "
+            "OR (status IN ('dropped','done') AND json_extract(data,'$.text')=?))", tk, text))
+    issues = [i for i in issues if (freshness.recent(i.get("updated"))) and pending(i)]
+    if not issues:
         return 0
     prs = [json.loads(r["data"]) | {"repo": r["repo"]} for r in db.q("SELECT repo, data FROM prs WHERE own=1")]
     pr_list = "\n".join(f"- {p['repo']}#{p['number']}: {p['title']} ({p.get('headRefName')})" for p in prs)
@@ -218,7 +253,7 @@ def v1_leftovers() -> int:
         except Exception:
             continue
     ol = V1 / "state/open-loops.json"
-    if ol.exists():
+    if ol.exists() and freshness.recent(ol.stat().st_mtime):
         for l in json.loads(ol.read_text()).get("loops", []):
             if l.get("status") == "open":
                 blobs.append({"file": "open-loops", "kind": "OPEN_LOOP", "title": l.get("action"), "source": l.get("source")})
@@ -256,6 +291,8 @@ def granola_sweep() -> int:
         return 0
     n = 0
     for x in items:
+        if not freshness.recent(x.get("date")):
+            continue
         who = (x.get("assignee") or "").lower()
         mine = any(k in who for k in site.name_fragments()) or who in ("unassigned", "", "sin asignar")
         if not mine:

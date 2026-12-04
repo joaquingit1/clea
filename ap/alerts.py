@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 
 from . import db, site
-from .core import log, now
+from .core import CFG, log, now
 
 SERVICE = re.compile(r"^\s*\[(\w[\w-]*)\]")
 ROUTE = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE)\s+(/[\w./-]*)")
@@ -28,9 +28,17 @@ DD_STATE = re.compile(r"^\W*(?:re-?)?(?:triggered|warn(?:ing)?|recovered|alert|n
 TITLE = re.compile(r"^\s*(?:\[[^\]]+\])+\s*([^\n/]{4,})")
 
 
+GRAFANA = re.compile(r"^\s*\[(FIRING|RESOLVED)(?::\d+)?\]\s*([^\n]+)", re.I)
+SENTRY = re.compile(r"https://([a-z0-9.-]+\.sentry\.io)/issues/(\d+)(?:[/?#>|]|$)", re.I)
+
+
 def fingerprint(text: str) -> str:
     """service|route|error. Datadog monitor alerts ("Warn: [schools][prd] Memoria alta en...") carry the service after
     a state prefix and often no exception or status, so the monitor title names the pattern."""
+    if match := GRAFANA.match(text):
+        return f"grafana|{match[2].strip()}"
+    if match := SENTRY.search(text):
+        return f"sentry|{match[1]}|{match[2]}"
     body = DD_STATE.sub("", text.strip())
     svc = (SERVICE.search(body) or [None, "?"])[1]
     r = ROUTE.search(body)
@@ -51,23 +59,41 @@ def record(ev: dict) -> dict | None:
     text = ev["text"] or ""
     fp = fingerprint(text)
     led = _ledger()
-    if re.match(r"^\W*(recovered|recuperado)\b", text.strip(), re.I) or "Recuperado:" in text[:200]:
+    grafana = GRAFANA.match(text)
+    if (grafana and grafana[1].upper() == "RESOLVED") or re.match(r"^\W*(recovered|recuperado)\b", text.strip(), re.I) or "Recuperado:" in text[:200]:
         # a recovery is not a hit: it ends the episode
         if fp in led:
             led[fp]["recovered_at"] = now()
             db.kv_set("alert_patterns", led)
+            if grafana:
+                # Retire an unstarted investigation if the monitor recovered before pickup.
+                it = db.open_item_for_thread(f"alert:{fp}")
+                if it and it["status"] == "telemetry" and not it["claimed_by"]:
+                    db.update_item(it["id"], status="dropped", note=site.t("Alert recovered before pickup", "La alerta se recuperó antes de iniciar el análisis"))
         return None
+    configured_source = ev["channel"] in CFG.get("extra_alerts_channels", []) and (grafana or SENTRY.search(text))
     e = led.setdefault(fp, {"count": 0, "hits": [], "first_seen": now(), "status": "watched",
-                            "in_fence": site.in_fence(text, "alert_re"), "sample": text[:600]})
+                            "in_fence": bool(configured_source or site.in_fence(text, "alert_re")), "sample": text[:600]})
+    reopened = bool(grafana and e.pop("recovered_at", None))
     e["count"] += 1
-    e["hits"] = [h for h in e["hits"] if h > now() - 7 * 86400] + [now()]
-    e["last_seen"] = now()
+    event_at = float(ev["ts"]) if ev["ts"] else now()
+    e["hits"] = [h for h in [*e["hits"], event_at] if h > now() - 7 * 86400]
+    e["last_seen"] = max(e.get("last_seen", 0), event_at)
     e["last_event"] = ev["id"]
     h24 = sum(1 for h in e["hits"] if h > now() - 86400)
     h7 = len(e["hits"])
     esc = None
-    if e["status"] == "watched":
-        if e["count"] == 1 and e["in_fence"] and BODY.search(text):
+    if event_at < now() - 48 * 3600:
+        if e["status"] == "watched":
+            e["history_only"] = True
+        db.kv_set("alert_patterns", led)
+        return None
+    first_live = e["count"] == 1 or e.pop("history_only", False)
+    if grafana and e["in_fence"] and (first_live or reopened):
+        esc = {"why": "Grafana firing in a monitored service", "fp": fp}
+        e["status"] = "looked"
+    elif e["status"] == "watched":
+        if first_live and e["in_fence"] and (SENTRY.search(text) or BODY.search(text)):
             esc = {"why": "first sight, in fence, real error body", "fp": fp}
             e["status"] = "looked"
         elif h24 >= 3 or h7 >= 10:
@@ -125,8 +151,11 @@ def mitigated(fp: str) -> None:
 
 def ingest(ev: dict) -> bool:
     """Called for every alerts-channel event instead of model triage. Returns True when handled."""
-    esc = record(ev)
-    if esc:
-        escalate(ev, esc)
-    db.x("UPDATE events SET triaged=1 WHERE id=?", ev["id"])
+    with db.tx():
+        pending = db.q1("SELECT triaged FROM events WHERE id=?", ev["id"])
+        if pending and not pending["triaged"]:
+            esc = record(ev)
+            if esc:
+                escalate(ev, esc)
+            db.x("UPDATE events SET triaged=1 WHERE id=?", ev["id"])
     return True

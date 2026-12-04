@@ -12,6 +12,7 @@ is remembered as seen, so connecting Jira never starts forty investigations.
 """
 from __future__ import annotations
 
+import re
 import time
 
 from . import db, site
@@ -61,6 +62,28 @@ def fetch(limit: int = 100) -> list[dict]:
     return out
 
 
+def skip_inactive(it: dict) -> bool:
+    """Check a primary Jira source before a queued investigation spends its first model call."""
+    key = str(it["data"].get("jira") or "")
+    if not enabled() or it["thread_key"] != f"jira:{key}" or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", key):
+        return False
+    from . import setup
+    try:
+        fields = setup.jira_call(f"/rest/api/3/issue/{key}?fields=status,updated")["fields"]
+        category = fields["status"]["statusCategory"]["key"]
+        if not category:
+            raise ValueError("missing Jira status category")
+    except Exception as exc:
+        log("tickets: waiting for Jira status", item=it["id"], error=type(exc).__name__)
+        db.update_item(it["id"], next_run_in=900)
+        return True
+    if category == "done" or site.backlog(fields.get("updated")):
+        db.update_item(it["id"], status="dropped", note=site.t("Source ticket closed or outside the intake window",
+                                                              "El ticket se cerró o quedó fuera del período de seguimiento"))
+        return True
+    return False
+
+
 def _age_days(updated: str) -> float:
     try:
         return (time.time() - time.mktime(time.strptime(updated[:19], "%Y-%m-%dT%H:%M:%S"))) / 86400
@@ -80,20 +103,26 @@ def poll() -> int:
     for i in issues:
         key, tk = i["key"], f"jira:{i['key']}"
         text = f"{key} {i['summary']}\n{i['description']}"
-        if key in seen:
+        if seen.get(key) == i["updated"]:
             continue
-        if first and (_age_days(i["updated"]) > FIRST_SYNC_DAYS or site.backlog(i["updated"])):
+        if site.backlog(i["updated"]):
             seen[key] = i["updated"]  # the baseline: older backlog is known, not work the install was asked to start
+            continue
+        current = db.open_item_for_thread(tk)
+        if current:
+            db.update_item(current["id"], data={"source_updated_at": i["updated"], "ticket_status": i["status"],
+                                               "summary": i["summary"], "text": text})
+            seen[key] = i["updated"]
             continue
         if made >= PER_POLL:
             continue  # not marked seen: the next pass takes it
         seen[key] = i["updated"]
-        if db.open_item_for_thread(tk) or db.q1("SELECT 1 FROM items WHERE thread_key=? AND status IN ('dropped','done') AND "
+        if db.q1("SELECT 1 FROM items WHERE thread_key=? AND status IN ('dropped','done') AND "
                                                  "json_extract(data,'$.text')=?", tk, text):
             continue  # already being worked, or judged while it read exactly like this
         urgency = 3 if i["priority"] in ("Highest", "High", "Critical", "Blocker") else 2 if i["priority"] == "Medium" else 1
         iid = db.create_item("TASK", "investigate", f"{key}: {i['summary'][:80]}", tk, urgency=urgency,
-                             data={"summary": i["summary"], "text": text, "jira": key, "from": "tickets", "ticket_status": i["status"]})
+                             data={"source_updated_at": i["updated"], "summary": i["summary"], "text": text, "jira": key, "from": "tickets", "ticket_status": i["status"]})
         if iid:
             made += 1
             log("tickets: case opened", item=iid, key=key, status=i["status"])

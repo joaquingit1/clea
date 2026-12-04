@@ -197,17 +197,14 @@ def reply_draft(it: dict) -> None:
         # the verification is still running: one ask with the facts beats a placeholder now and the facts later
         #
         return db.update_item(it["id"], next_run_in=120, note="waiting for the verification verdict")
-    if _joaquin_already_answered(d):
-        db.add_signal("reply_skipped", {"why": f"{site.first_name()} already answered"}, it["id"])
-        return db.update_item(it["id"], status="done", note=site.t(f"{site.first_name()} already answered", "ya respondió él"))
-    settled = _settled_by_him(it)
+    settled = (site.t("Already answered", "Ya respondiste") if _joaquin_already_answered(d) else _settled_by_him(it))
     if settled:
-        db.add_signal("reply_skipped", {"why": settled, "after_his_answer": True}, it["id"])
-        db.update_item(it["id"], status="done", note=site.t(
-            f"{site.first_name()} already answered and nothing new asks anything of them: {settled[:180]}",
-            f"ya respondió él, lo nuevo no le pide nada: {settled[:180]}"))
-        from . import dm
-        dm.close_case_thread(db.item(it["id"]), settled)
+        with db.tx():
+            for row in db.q("SELECT id FROM artifacts WHERE item_id=? AND kind='approval' AND outcome IS NULL", it["id"]):
+                db.set_artifact_outcome(row["id"], "superseded", {"why": settled})
+            db.add_signal("reply_skipped", {"why": settled}, it["id"])
+            db.update_item(it["id"], status="dropped", note=settled,
+                           data={"reply_disposition": "handled_by_user", "needs_you": False, "reply_text": None})
         return
     read_at = now()  # _decide reads the conversation now; what is posted after this, the draft has not seen
     r = _decide(it)

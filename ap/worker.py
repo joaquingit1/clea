@@ -81,11 +81,16 @@ class Awake:
 
 
 def run_stage(it: dict) -> None:
+    from . import audit, freshness
+    if freshness.expire(it):
+        db.release(it["id"])
+        return
     status = it["status"]
     _, ref = STAGES[status]
     fn = getattr(sys.modules[f"ap.{ref.split('.')[0]}"], ref.split('.')[1])  # resolved now: hot reload swaps it
     t0 = time.time()
     # own-PR delivery (fixes on his PRs, harness-built fixes) gets the reserved Muse slots
+    owner = audit.active_case.set(it["id"])
     muse._prio.hi = it["kind"] in ("CI", "COMMENTS") or status in ("self_find", "self_review", "fix", "gate", "publish",
                                                                    "ci_fix", "comments_triage", "comments_reply")
     worker = it.get("claimed_by") or ""
@@ -117,6 +122,9 @@ def run_stage(it: dict) -> None:
         with Awake(), (claude.exempt_ctx() if someone_waits else contextlib.nullcontext()):
             fn(it)
         db.update_item(it["id"], attempts=0)
+    except freshness.DispatchDeferred:
+        if not freshness.expire(it):
+            db.update_item(it["id"], next_run_in=60)
     except muse.MuseRateLimited as e:
         db.kv_set("muse_paused_until", int(time.time()) + CFG["muse"]["rate_limit_backoff_s"])
         db.update_item(it["id"], next_run_in=CFG["muse"]["rate_limit_backoff_s"], last_error=f"muse rate limited: {e}"[:500])
@@ -167,6 +175,7 @@ def run_stage(it: dict) -> None:
         else:
             db.update_item(it["id"], attempts=n, last_error=err, next_run_in=120 * n)
     finally:
+        audit.active_case.reset(owner)
         done.set()
         db.release(it["id"])
         db.kv_set(f"stage_started:{threading.current_thread().name}", {})
@@ -213,8 +222,18 @@ def requeue_harness_bugs() -> int:
     """Items blocked by a harness exception go back to their stage once the code changed. A self_review block gets the
     verdict once more when the code deciding it changed (no rev: blocked before it was recorded): 06b202a made spent
     rounds publish #595's kind of findings as his steps, and #595, blocked that afternoon, stayed blocked 45 h."""
+    from .core import item_dir
     from .ingest import verdict_rev
     rev, n = code_rev(), 0
+    for r in db.q("SELECT id FROM items WHERE kind='REVIEW' AND status='blocked' "
+                  "AND last_error LIKE '%finder pass failed (correctness)%' "
+                  "AND json_extract(data,'$.retried_bounded_review') IS NULL"):
+        patch = item_dir(r["id"]) / "diff.patch"
+        if patch.exists() and patch.stat().st_size > 32000:
+            db.update_item(r["id"], status="review_find", attempts=0, last_error=None, next_run_at=0,
+                           note="Retry the incomplete pass with checkpointed sections",
+                           data={"retried_bounded_review": True, "blocked_reason": None})
+            n += 1
     for r in db.q("SELECT id, data FROM items WHERE status='blocked' AND json_extract(data,'$.harness_bug_rev') IS NOT NULL"):
         d = json.loads(r["data"])
         if d.get("harness_bug_rev") != rev and d.get("blocked_stage"):
@@ -311,6 +330,8 @@ def pool_turn(name: str, statuses: list[str], kinds: list[str] | None, worker: s
             # delivery before looking at urgency left no urgent case outside them claimable (10-16/17: schools#1091
             # and cometa#3098, urgency 3, sat in review_verify from 23:18 and 01:47 while this pool ran critiques)
             off_hours = [s for s in allowed if s not in db.OFF_HOURS_STAGES]
+    elif name == "fast" and not work_hours() and muse._claude_route("review-all"):
+        off_hours = ["review_prepare", "review_find"]
     try:
         it = db.claim_next(allowed, worker, kinds=kinds, urgent_only=off_hours)
     except Exception as e:  # a transient sqlite lock must never kill a pool thread
@@ -1150,7 +1171,14 @@ def schedule(bg) -> None:
     wh = work_hours()
     slack_every = S["slack_poll_s"] if wh else 600
     if every("slack", slack_every):
-        bg("ingest-slack", lambda: (ingest.poll_channels(), ingest.poll_threads()))
+        bg("ingest-slack", lambda: ingest.poll_channels(include_alerts=False, include_dms=False))
+        bg("ingest-dms", lambda: ingest.poll_dms(limit=8))
+        bg("ingest-threads", lambda: ingest.poll_threads(limit=12))
+    if every("alert-channels", S["slack_poll_s"]):
+        bg("ingest-alerts", ingest.poll_alerts)
+    if every("source-retention", 3600):
+        from . import freshness
+        bg("source-retention", freshness.reconcile)
     if every("mentions", S["mention_search_s"] if wh else 900):
         bg("ingest-mentions", ingest.search_mentions)
     if every("github", S["github_poll_s"]):

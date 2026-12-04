@@ -38,6 +38,13 @@ def pr_view(repo: str, n: int) -> dict:
     return json.loads(p.stdout)
 
 
+def review_target(repo: str, n: int) -> dict:
+    result = run(["gh", "pr", "view", str(n), "-R", site.slug(repo), "--json", "state,headRefOid,isDraft,reviewRequests"], timeout=30)
+    if result.returncode:
+        raise RuntimeError("GitHub review state is unavailable")
+    return json.loads(result.stdout)
+
+
 def pr_list(repo: str, search: str, limit: int = 50) -> list[dict]:
     p = run(["gh", "pr", "list", "-R", site.slug(repo), "--search", search, "--limit", str(limit),
              "--json", "number,title,author,headRefOid,isDraft,updatedAt,baseRefName,headRefName,url,createdAt"], timeout=120)
@@ -154,7 +161,7 @@ def run_log_tail(repo: str, run_id: int, lines: int = 250) -> str:
 
 
 THREADS_Q = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
-  reviewThreads(first:100){nodes{id isResolved isOutdated comments(first:30){nodes{databaseId author{login} body path line url}}}}}}}"""
+  reviewThreads(first:100){nodes{id isResolved isOutdated comments(first:30){nodes{databaseId author{login} body path line url updatedAt}}}}}}}"""
 
 
 def review_threads(repo: str, n: int) -> list[dict]:
@@ -171,7 +178,7 @@ def review_threads(repo: str, n: int) -> list[dict]:
         out.append({"thread_id": t["id"], "resolved": t["isResolved"], "outdated": t["isOutdated"],
                     "first_author": (cs[0]["author"] or {}).get("login", ""),
                     "last_author": (cs[-1]["author"] or {}).get("login", ""),
-                    "comment_id": cs[0]["databaseId"], "last_comment_id": cs[-1]["databaseId"],
+                    "updated_at": cs[-1].get("updatedAt"), "comment_id": cs[0]["databaseId"], "last_comment_id": cs[-1]["databaseId"],
                     "path": cs[0].get("path"), "line": cs[0].get("line"), "url": cs[0].get("url"),
                     "body": "\n---\n".join(f"{(c['author'] or {}).get('login')}: {c['body'][:2000]}" for c in cs)[-4000:]})
     return out

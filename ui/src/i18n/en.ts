@@ -78,7 +78,7 @@ export const en = {
   "sidebar.reviews": "Reviews to send · {n}",
   "sidebar.messages": "Messages and decisions",
   "sidebar.nothing": "Nothing for now.",
-  "sidebar.inProgress": "In progress · {n}",
+  "sidebar.inProgress": "Waiting · {n}",
   "sidebar.inProgressHint": "waiting on CI, a deploy or someone on the team",
   "sidebar.today": "Today · {n}",
   "sidebar.yesterday": "Yesterday · {n}",
@@ -252,6 +252,9 @@ export const en = {
   // one PR
   "pr.gone": "{pr} is no longer among your open PRs (was it merged or closed?).",
   "pr.backHome": "Back to home",
+  "pr.references": "Referenced in this PR",
+  "pr.slackThread": "Slack thread",
+  "pr.linkedIssue": "Linked issue",
   "pr.readyShort": "ready to merge",
   "pr.ready": "Ready to merge",
   "pr.readyBot": "Ready, with CodeRabbit only",

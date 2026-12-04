@@ -10,6 +10,9 @@ import { CiDot, Glyph, Tag, TicketLink } from "./ui";
 export function PrView({ repo, n, board }: { repo: string; n: number; board: Board | null }) {
   const pr = board?.prs.find((p) => p.repo === repo && p.number === n) ?? null;
   const { data: t } = usePoll<ThreadDetail>(pr?.case ? `/api/thread/${pr.case}` : null, 15000);
+  const { data: context } = usePoll<{ sections: { title: string; text: string }[]; links: string[]; tickets: string[] }>(
+    pr ? `/api/pr/${encodeURIComponent(repo)}/${n}/context` : null, 30000,
+  );
   if (!board) return <div className="grid h-full place-items-center text-[13px] text-fg-3"><span className="shimmer">{tr("common.loading")}</span></div>;
   if (!pr)
     return (
@@ -62,6 +65,23 @@ export function PrView({ repo, n, board }: { repo: string; n: number; board: Boa
             {pr.after.length && pr.state === "queued" ? tr("pr.goesAfter", { list: pr.after.join(", ") }) : ""}
           </p>
 
+          {context && (context.sections.length > 0 || context.tickets.length > 0 || context.links.length > 0) && (
+            <section className="mt-6 space-y-3">
+              {context.sections.map((section, i) => (
+                <div key={i}>
+                  {section.title && <h2 className="text-[14px] font-semibold">{section.title}</h2>}
+                  <p className="whitespace-pre-line text-[13.5px] text-fg-2">{section.text}</p>
+                </div>
+              ))}
+              {(context.links.length > 0 || context.tickets.length > 0) && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[13px] text-fg-3">{tr("pr.references")}</span>
+                  {context.tickets.map(id => <TicketLink key={id} id={id} />)}
+                  {context.links.map(url => <a key={url} href={url} target="_blank" rel="noreferrer" className="text-[13px] text-accent underline">{url.includes(".slack.com/") ? tr("pr.slackThread") : tr("pr.linkedIssue")}</a>)}
+                </div>
+              )}
+            </section>
+          )}
           <div className={"glass-strong mt-7 rounded-3xl p-5"}>
             <p className={cx("text-[14px] font-semibold", pr.state === "decide" && "text-amber")}>
               {tr(ready ? "pr.merge" : pr.state === "decide" ? "pr.decide" : pr.state === "queued" ? "pr.queued" : "pr.notYet")}

@@ -267,6 +267,8 @@ CLAUDE_ROUTES = [
     (("comments",), "sonnet", ("Read", "Grep", "Glob")),
     (("investigate", "plan", "draft", "reply", "claude-"), "opus", ("Read", "Grep", "Glob")),
     (("review-own-",), "sonnet", ("Read", "Grep", "Glob")),  # 2026-09-29: finders on our own PRs are bulk reading; Opus verifies
+    (("review-correctness-slice",), "sonnet", ()),
+    (("review-correctness",), "sonnet", ("Read", "Grep", "Glob")),
     (("review-",), "opus", ("Read", "Grep", "Glob")),  # 2026-09-23: "we need a good model for reviews"
     (("learn", "judge"), "opus", ()),  # rules that shape every prompt are not a free-model job
     (("patrol",), "sonnet", ("Read", "Grep", "Glob")),  # 2026-09-27: free model returned no usable JSON 6 runs in a row
@@ -304,7 +306,7 @@ def _via_claude(agent, prompt, schema, cwd, lane, item_id, timeout, model, tools
     # (10 dossiers from #909 on wrote 'reading slack-context.md was denied'; critique always passed the dir)
     add = (str(VAR),) if str(VAR) in prompt else ()
     with _claude_sem, pool, claude.caller_ctx(lane if lane != agent else None):
-        kw = dict(cwd=cwd, schema=schema, tools=tools, item_id=item_id, add_dirs=add,
+        kw = dict(cwd=str(VAR) if not tools and lane in ("context", "prioritize", "triage", "triage2", "review-correctness-slice") else cwd, schema=schema, tools=tools, item_id=item_id, add_dirs=add,
                   timeout=min(timeout or 900, 1500 if lane.startswith("review") else 900), urgent=True)
         try:
             out = claude.lean(role, prompt, model=model, **kw)
@@ -327,7 +329,13 @@ def call(agent: str, prompt: str, *, cwd: str, schema: dict | None = None, lane:
     routes and the free chain: a rate limit on it raises MuseRateLimited at once (the code scanner runs it beside Haiku
     and keeps going without it). `claude_model` asks the lane's question of that Claude tier instead of the lane's own
     (a mid-tier answer that settled nothing, asked again of Opus)."""
+    from . import freshness, routine
+    item_id = freshness.eligible_dispatch(item_id)
     lane = lane or agent
+    if not model and not claude_model:
+        free = routine.call(agent, prompt, schema, lane, item_id, timeout)
+        if free is not None:
+            return free
     route = None if model else _claude_route(lane)
     if claude_model and not model:
         route = (claude_model, (route or (None, ("Read", "Grep", "Glob")))[1])
@@ -362,6 +370,7 @@ def call(agent: str, prompt: str, *, cwd: str, schema: dict | None = None, lane:
         sem = (_sem_triage if lane == "triage" else _sem_hi if getattr(_prio, "hi", False)
                else _sem if lane.startswith(LOW_LANES) else _sem_mid)
         with sem:
+            freshness.eligible_dispatch(item_id)
             global _inflight
             with _inflight_lock:
                 _inflight += 1

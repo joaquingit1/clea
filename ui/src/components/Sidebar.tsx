@@ -43,7 +43,7 @@ export function Sidebar({
   // everything else Clea is on or just did, like the agent apps' thread list: in flight, then the last 48 h by day
   const waiting = threads.filter((t) => t.phase === "waiting").sort((a, b) => b.updated - a.updated);
   const since = Date.now() / 1000 - 2 * 86400;
-  const recent = threads.filter((t) => (t.phase === "done" || t.phase === "closed") && t.updated > since).sort((a, b) => b.updated - a.updated);
+  const recent = threads.filter((t) => t.phase === "done" && t.updated > since).sort((a, b) => b.updated - a.updated);
   const today = new Date().toDateString();
   const recentToday = recent.filter((t) => new Date(t.updated * 1000).toDateString() === today);
   const recentBefore = recent.filter((t) => new Date(t.updated * 1000).toDateString() !== today);
@@ -129,11 +129,9 @@ export function Sidebar({
           {!others.length ? <p className="px-2 py-1 text-[13px] text-fg-3">{tr("sidebar.nothing")}</p> : null}
         </Group>
         {waiting.length ? (
-          <Group title={tr("sidebar.inProgress", { n: waiting.length })} hint={tr("sidebar.inProgressHint")}>
-            {waiting.slice(0, 12).map((t) => (
-              <ThreadRow key={t.id} t={t} on={route.page === "thread" && route.id === t.id} />
-            ))}
-          </Group>
+          <Nav to={href({ page: "threads" })} on={false} icon={<Columns3 size={16} strokeWidth={1.8} />}>
+            {tr("sidebar.inProgress", { n: waiting.length })}
+          </Nav>
         ) : null}
         {recentToday.length ? (
           <Group title={tr("sidebar.today", { n: recentToday.length })} more={recentToday.length > 15 ? { to: href({ page: "activity" }), n: recentToday.length } : undefined}>
