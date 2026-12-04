@@ -18,6 +18,14 @@ desktop/out/
 /var/
 /config.json
 /secrets.json
+/secrets.tmp
+/config.json.tmp
+/guard/policy.json
+/guard/policy.json.tmp
+/rules/
+/knowledge/
+/style/
+/prompts/style/
 /codex/
 /worktrees/
 /mirror/

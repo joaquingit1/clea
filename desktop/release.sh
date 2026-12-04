@@ -8,9 +8,15 @@
 # A download that opens with no question needs a Developer ID certificate and Apple's notarization, which this script
 # does not do yet.
 set -euo pipefail
-ROOT=${0:A:h:h}
+CHECKOUT=${0:A:h:h}
+OUT=${1:-$CHECKOUT/desktop/out}
+OUT=${OUT:A}
+REVISION=$(git -C "$CHECKOUT" rev-parse --verify HEAD)
+ROOT=$(mktemp -d)
+trap 'rm -rf "$ROOT"' EXIT
+sh "$CHECKOUT/desktop/release-source.sh" "$CHECKOUT" "$REVISION" | tar -xf - -C "$ROOT"
 DESK=$ROOT/desktop
-OUT=${1:-$DESK/out}
+print "Building Clea from $REVISION"
 VERSION=$(node -p "require('$DESK/package.json').version")
 
 # the Python the app carries: a standalone CPython build (github.com/astral-sh/python-build-standalone), pinned by hash
@@ -31,7 +37,7 @@ say "the window (Electron)"
 (cd $DESK && npm ci --no-audit --no-fund >/dev/null && npx electron-packager . Clea --platform=darwin --arch=arm64 --out=$OUT --overwrite \
   --icon=build/icon.icns --app-bundle-id=com.joaquincastellano.clea --helper-bundle-id=com.joaquincastellano.clea.helper \
   --app-copyright="© 2026 Joaquin Castellano" --app-category-type=public.app-category.productivity \
-  --ignore='^/out' --ignore='^/build' --ignore='^/tools' --ignore='^/release\.sh' --prune=true >/dev/null)
+  --ignore='^/out' --ignore='^/build' --ignore='^/tools' --ignore='^/release(-source)?\.sh' --prune=true >/dev/null)
 APP=$OUT/Clea-darwin-arm64/Clea.app
 RES=$APP/Contents/Resources
 
@@ -39,6 +45,7 @@ say "the engine"
 mkdir -p $RES/engine/ui $RES/engine/guard $RES/engine/bin
 rsync -a --exclude __pycache__ $ROOT/ap $ROOT/prompts $RES/engine/
 cp $ROOT/bin/ap-dtest $RES/engine/bin/
+print -r -- "$REVISION" > "$RES/engine/REVISION"
 rsync -a $ROOT/ui/dist $RES/engine/ui/
 cp $ROOT/guard/ap_guard.py $RES/engine/guard/
 cp $ROOT/LICENSE $ROOT/NOTICE $RES/ 2>/dev/null || true
