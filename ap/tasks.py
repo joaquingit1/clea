@@ -14,6 +14,7 @@ import re
 import time
 from pathlib import Path
 
+from . import ops_work
 from . import approvals, cases, claude, context, cover, db, finders, gates, gh, merge_order, muse, outbound, site, slack, worktree
 from .core import CFG, V1, item_dir, log, now, run, slug
 
@@ -22,10 +23,14 @@ PRECEDENTS_FOUND = {"type": "array", "items": {"type": "object", "required": ["r
     "school": {"type": "string"}, "link": {"type": "string"}, "kind": {"type": "string"}}},
     "description": "earlier requests of the same kind found in the precedent hunt, with how each was actually resolved (only when the thread or ticket shows the resolution)"}
 DOSSIER = {"type": "object", "required": ["problem", "hypotheses", "root_cause", "root_cause_status", "repos",
-                                          "needs_migration", "new_ux", "in_fence", "recommendation", "evidence"],
+                                          "needs_migration", "new_ux", "in_fence", "recommendation", "evidence", "operational_work"],
            "properties": {
                "problem": {"type": "string"}, "root_cause": {"type": "string"},
                "root_cause_status": {"type": "string", "enum": ["proven", "probable", "unknown"]},
+               "scope_name": {"type": "string", "description": "Exact full customer or organization name from the source message, if present."},
+               "operational_work": {"type": "string", "enum": ["verify", "repair", "none"],
+                                    "description": "Remaining scoped read or record correction we can carry out or prepare. "
+                                                   "Use repair even when the product behaves as designed or a product decision also remains."},
                "precedents_found": PRECEDENTS_FOUND,
                "hypotheses": {"type": "array", "items": {"type": "object", "required": ["h", "confidence", "evidence"],
                               "properties": {"h": {"type": "string"}, "confidence": {"type": "number"},
@@ -448,6 +453,8 @@ DARK_RECHECK = 6 * 3600
 def telemetry(it: dict) -> None:
     if _folded(it):
         return
+    if it["data"].get("ops_pending"):
+        return ops_work.verify(it, READ_ROOT)
     dark = db.kv_get("telemetry_all_blind")
     if dark and now() - dark["at"] < dark.get("window", DARK_RECHECK):
         # the last gather saw through none of its sources: another one pays the same to see nothing (2026-10-14: Datadog
@@ -608,6 +615,8 @@ def investigate(it: dict) -> None:
         # the team users: ours to fix
         dossier["in_fence"] = True
         dossier["fence_note"] = f"shared surface, raised to / driven by the {site.of_team('squad')}"
+    if ops_work.route(it, dossier):
+        return
     if not dossier["in_fence"]:
         rec = "drop" if rec == "drop" else "info"
     # build by default for bugs and incidents we own: the draft PR is the proposal
@@ -849,7 +858,7 @@ def plan(it: dict) -> None:
               + f"Allowed repos: {', '.join(CFG['repos'])}.\n" + (f"\nSlack-wide context (orientation on priorities and ownership only; not a fact source): {context.CTX_FILE}\n" if context.CTX_FILE.exists() else "")
               + (f"\nPREVIOUS PLAN WAS REJECTED BY THE CRITIC. Required changes:\n{json.dumps(feedback, ensure_ascii=False)}\n" if feedback else "")
               + _repro_text(it) + _later_messages(it))
-    p = muse.call("ap-plan", prompt, cwd=READ_ROOT, schema=PLAN, lane="plan", item_id=it["id"])
+    p = muse.call("ap-plan", prompt + ops_work.build_brief(it), cwd=READ_ROOT, schema=PLAN, lane="plan", item_id=it["id"])
     # a part outside the repos is work no build can do (a Slack reply, a prod check): it is kept as `outside`, never a
     # stage failure (2026-10-05: #492's critic asked for a Slack reply to a teammate and a prod SELECT before building, the
     # planner wrote them as parts of repo 'gate', 'slack-draft' and 'slack', and plan failed 3x into blocked, $4 spent)
@@ -858,6 +867,8 @@ def plan(it: dict) -> None:
         for x in p["parts"] if x["repo"] not in CFG["repos"]]
     p["parts"] = [x for x in p["parts"] if x["repo"] in CFG["repos"]]
     if not p["parts"]:  # nothing to build: his call or the squad's, drafted by propose with the plan in the case folder
+        if it["data"].get("ops_result") == "repair":
+            return ops_work.replan(it, site.t("The planner omitted the required repair script and its tests.", "El plan omitió el script de corrección y sus pruebas."))
         (d / "plan.json").write_text(json.dumps(p, ensure_ascii=False, indent=1))
         return db.update_item(it["id"], status="propose", note="plan: no code change", data={"plan": p})
     rep = it["data"].get("repro") or {}
@@ -904,6 +915,8 @@ def critique(it: dict) -> None:
                                                               "critique_open": None})
     if c["verdict"] == "revise" and rounds < CFG["quality"]["max_plan_rounds"]:
         return db.update_item(it["id"], status="plan", data={"critique": c, "plan_rounds": rounds})
+    if it["data"].get("ops_result") == "repair" and c["verdict"] in ("drop", "propose"):
+        return ops_work.replan(it, str(c.get("required_changes") or c["notes"])[:500])
     if c["verdict"] == "drop":
         return db.update_item(it["id"], status="dropped", note="critic: drop", data={"critique": c})
     # out of plan rounds with "revise": build with the critic's open changes attached, which the build and the self
@@ -953,6 +966,10 @@ def propose(it: dict) -> None:
     """Needs a human decision: draft the squad-group message (diagnosis + concrete proposal +
     open question), Opus-checked, left as a composer draft in the team channel."""
     d = item_dir(it["id"])
+    if it["data"].get("ops_result") == "repair":
+        return ops_work.replan(it, site.t("The repair still requires a tested artifact.", "Todavía falta preparar y probar la corrección."))
+    if ops_work.route(it):
+        return
     dossier = it["data"].get("dossier", {})
     design = site.design_owner()
     prompt = (f"Write the message {site.first_name()} would post in his squad channel to propose this. Shape: link to what "
@@ -982,6 +999,10 @@ PROPOSAL_WHERE = (f"Where it goes: a new top-level message in {site.first_name()
 def propose_check(it: dict) -> None:
     # the checker is told where the text lands (2026-10-01: #361's squad proposal came back as "buenas a teammate!..." for her
     # thread in another channel, and the ask would have posted it top-level in the squad channel)
+    if it["data"].get("ops_result") == "repair":
+        return ops_work.replan(it, site.t("The repair still requires a tested artifact.", "Todavía falta preparar y probar la corrección."))
+    if ops_work.route(it):
+        return
     dossier = it["data"].get("dossier", {})
     schema = {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "hold": approvals.HOLD}}
     draft = it["data"]["proposal_draft"]
@@ -1097,7 +1118,7 @@ def build(it: dict) -> None:
               + (f"Related open PRs by teammates (never duplicate their work; the PR body must say how this relates to them):\n{_related_text(it)}\n" if _related_text(it) else "")
               + (f"Earlier parts already opened as PRs (this part depends on them): {[p['pr_url'] for p in prev]}\n" if prev else "")
               + f"Sibling repos for reading contracts: {READ_ROOT}" + _later_messages(it) + _resume_text(wt, part["repo"]))
-    out = claude.build("build", prompt, cwd=str(wt), add_dirs=(READ_ROOT, str(d)), item_id=it["id"],
+    out = claude.build("build", prompt + ops_work.build_brief(it), cwd=str(wt), add_dirs=(READ_ROOT, str(d)), item_id=it["id"],
                        urgent=it["urgency"] >= 3)
     ledger = wt / "AP_LEDGER.json"
     commits = run(["git", "-C", str(wt), "rev-list", "--count",
@@ -2514,6 +2535,8 @@ def team_message(it: dict, revision: str | None = None) -> dict | None:
 
 def announce(it: dict) -> None:
     """Draft the accompanying Slack texts (v1 rule: every PR ships with them)."""
+    if ops_work.await_application(it):
+        return
     try:
         if not (it["data"].get("team_message") or {}).get("text"):
             team_message(it)
@@ -2540,6 +2563,8 @@ def announce(it: dict) -> None:
 
 
 def announce_check(it: dict) -> None:
+    if ops_work.await_application(it):
+        return
     with claude.pool_ctx("delivery"):
         _announce_check(it)
 

@@ -1178,7 +1178,7 @@ def orchestrator(prompt: str, *, cwd: str, schema: dict, session: str | None = N
 
 
 def telemetry(prompt: str, *, cwd: str, schema: dict, item_id: int | None = None, urgent: bool = False,
-              model: str = "opus") -> dict:
+              model: str = "opus", operational_scopes: list[str] | None = None, operational_run: str | None = None) -> dict:
     """Exception to 'Muse analyzes': Datadog/Sentry deep-dives run on Opus directly with the org's
     MCP connectors, because exact numbers and judgment matter. Read-only tools
     only; the transcript must show real MCP calls or the result is rejected."""
@@ -1191,6 +1191,9 @@ def telemetry(prompt: str, *, cwd: str, schema: dict, item_id: int | None = None
             "--tools", "ToolSearch", "Read", "Grep", "Glob", "--allowedTools", *TELEMETRY_TOOLS,
             "--disable-slash-commands", "--max-budget-usd", str(CFG["claude"]["per_call_usd"].get("telemetry", 4)),
             "--json-schema", json.dumps(schema)]
+    if operational_run:
+        from .ops_work import session_args
+        args[1:1] = session_args(operational_run)
     out = _invoke(args, "telemetry", item_id, cwd, 1500)
     from .bridge import _mcp_calls
     if not _mcp_calls(out.get("session_id", "")):
@@ -1198,4 +1201,10 @@ def telemetry(prompt: str, *, cwd: str, schema: dict, item_id: int | None = None
     so = out.get("structured_output")
     if so is None:
         raise ClaudeError("telemetry: no structured_output")
+    if operational_scopes is not None:
+        from .ops_work import matched_reads
+        checks = so.get("checks") or []
+        matched = matched_reads(out.get("session_id", ""), so.get("observations") or [], checks, operational_scopes)
+        so["_data_reads"] = sorted(set(matched.values())) if len(matched) == len(checks) else []
+        so["_verified_indexes"] = sorted(matched)
     return so

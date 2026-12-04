@@ -71,12 +71,13 @@ def proof(it: dict, repo: str, n: int, problem: str = "", model: bool = True) ->
     base = {"repo": repo, "pr": n, "pr_url": pr.get("url") or site.pr_url(repo, n),
             "author": (pr.get("author") or {}).get("login"), "at": now()}
     pr_text = _norm(f"{pr.get('title', '')}\n{pr.get('headRefName', '')}\n{pr.get('body') or ''}")
+    repair = it["data"].get("ops_result") == "repair"
     named = case_tickets(it) & set(cases.tickets_in(pr_text))
-    if named:
+    if named and not repair:
         named_ = ', '.join(sorted(named))
         return {**base, "how": "ticket", "reason": site.t(f"the PR names {named_}", f"el PR nombra {named_}")}
     thread = next((t for t in _thread_refs(it) if t in (pr.get("body") or "")), None)
-    if thread:
+    if thread and not repair:
         return {**base, "how": "thread", "reason": site.t(f"the PR links the case's Slack thread ({thread})",
                                                           f"el PR enlaza el hilo de Slack del caso ({thread})")}
     if not model:
@@ -89,6 +90,8 @@ def proof(it: dict, repo: str, n: int, problem: str = "", model: bool = True) ->
     d = it["data"]
     ds = d.get("dossier") or {}
     problem = problem or "\n".join(x for x in (ds.get("problem"), ds.get("root_cause"), d.get("summary"), (d.get("text") or "")[:2500]) if x)
+    if repair:
+        problem += "\nThe deliverable is a tested operational repair. Require the actual scoped correction and its tests in the diff."
     v = muse.call("ap-judge", "Does this pull request fix THIS reported problem? Read the diff, not the title. Say covers=true only "
                   "when the change itself removes the cause of this exact problem; touching the same files, the same screen or a "
                   "neighbouring defect is not enough. `reason`: the file and change that fix it, or what is missing.\n\n"
@@ -104,6 +107,9 @@ def proof(it: dict, repo: str, n: int, problem: str = "", model: bool = True) ->
 def link(it: dict, prf: dict, note_extra: str = "") -> None:
     """Close the case as covered by a proven PR, keeping the PR linked so closing.py finishes it on merge."""
     linked = [p for p in it["data"].get("linked_prs") or [] if p.get("pr_url") != prf["pr_url"]] + [prf]
+    from . import ops_work
+    if ops_work.await_application(it, linked):
+        return
     db.update_item(it["id"], status="done", note=site.t(f"covered by {prf['pr_url']} ({prf['how']}: {prf['reason'][:160]})",
                                                         f"lo cubre {prf['pr_url']} ({prf['how']}: {prf['reason'][:160]})"),
                    data={"linked_prs": linked, "covered_by": prf})

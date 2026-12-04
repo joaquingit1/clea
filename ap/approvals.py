@@ -18,6 +18,7 @@ import threading
 import re
 from datetime import datetime
 
+from . import ops_work
 from . import review_scope, db, gh, site, slack
 from .core import CFG, log, now
 
@@ -380,6 +381,8 @@ def _apply_side(a, meta, it, decision, text) -> None:
 
 
 def _apply(a, meta, it, decision, text) -> None:
+    if decision == "approve" and ops_work.stale_draft(it, meta, a["id"]):
+        return
     if decision == "approve" and meta["kind"] == "github_review" and not review_scope.keep(it):
         raise ValueError(site.t("Outside the configured review scope", "Fuera del filtro de revisiones"))
     root = meta.get("thread_ts") or a["ref"]
@@ -748,6 +751,7 @@ def _reviews_by_policy() -> None:
 
 
 def poll() -> int:
+    ops_work.recover()
     n, scheduled = 0, None
     _reviews_by_policy()
     for a in db.q("SELECT * FROM artifacts WHERE kind='approval' AND outcome IS NULL"):
