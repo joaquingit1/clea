@@ -35,5 +35,5 @@ def test_release_uses_committed_product_sources(tmp_path):
         assert archive.extractfile("ap/core.py").read() == b"original"
 
     shutil.copyfile(script.parents[1] / ".gitignore", tmp_path / ".gitignore")
-    for name in private + ["var/cases.db", "secrets.json"]:
+    for name in private + ["var/cases.db", "secrets.json", "secrets.tmp", "config.json.tmp", "guard/policy.json", "guard/policy.json.tmp"]:
         assert git("check-ignore", "--no-index", name) == name
