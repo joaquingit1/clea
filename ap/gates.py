@@ -382,7 +382,7 @@ def python(wt: Path, repo: str, files: list[str]) -> list[dict]:
     out.append(layer("ruff format", "pass" if r.returncode == 0 else "fail", r.stdout[-1500:]))
     r = run(["python3", "-m", "py_compile", *rel], cwd=root, timeout=120)
     out.append(layer("py_compile", "pass" if r.returncode == 0 else "fail", r.stderr[-1500:]))
-    # container tests, CI-equivalent and scoped (ap/dtest.py); api-cometa stays CI-only
+    # Run the container test recipe selected for this repository.
     from . import dtest
     try:
         recipe = dtest.recipe(repo)

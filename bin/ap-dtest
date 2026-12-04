@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+if [ "$#" -lt 2 ]; then
+    echo "Usage: ap-dtest REPO WORKTREE [CHANGED_FILE ...]" >&2
+    exit 2
+fi
+engine_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+for engine_python in "$engine_dir/.venv/bin/python" "$engine_dir/../python/bin/python3"; do
+    if [ -x "$engine_python" ]; then
+        PYTHONPATH="$engine_dir" exec "$engine_python" -P -m ap.dtest "$@"
+    fi
+done
+echo 'Clea could not find its Python runtime for the container test runner.' >&2
+exit 1

@@ -1163,3 +1163,71 @@ def billing_stop(s: Sim, ok: Checks):
         providers.state = state
     ok(not claude.stopped(), "choosing another way to reach a model ends the stop by itself")
 
+
+@scenario("console", "A reproduction blocker has a localized action and preserves its full diagnostic in the technical detail")
+def reproduction_blocker_card(s: Sim, ok: Checks):
+    from unittest.mock import patch
+    from ap import console, site
+
+    diagnostic = "Synthetic runner diagnostic " * 50
+    case = db.create_item("TASK", "blocked", "Missing receipt", "sim:missing-receipt", data={
+        "repro": {"verdict": "cannot_reproduce", "question": diagnostic},
+        "blocked_reason": "no pude reproducirlo: " + diagnostic[:900], "detail_pending": "Previous note"})
+    for language, title in (("en", "The problem still needs to be reproduced"), ("es", "Falta reproducir el problema")):
+        with patch.dict(site.CFG, language=language):
+            card = console.thread(case)
+            ok(card["next"]["title"] == title, f"{language} uses the install language, including for legacy records")
+            ok("Synthetic" not in card["need"] and "Synthetic" not in card["next"]["detail"], "the operator sees a concise action")
+            ok(diagnostic in card["detail"] and "Previous note" in card["detail"], "the technical view retains the unabridged diagnostic and prior notes")
+    db.update_item(case, data={"repro_blocker": "test_runner", "blocked_reason": "could not reproduce it: " + diagnostic[:900]})
+    with patch.dict(site.CFG, language="en"):
+        ok("test runner" in console.thread(case)["next"]["detail"], "a recorded runner failure identifies the missing step")
+    db.update_item(case, data={"blocked_reason": "CI is still failing"})
+    ok(console.thread(case)["next"]["detail"] == "CI is still failing", "an old reproduction cannot hide the current CI blocker")
+
+
+@scenario("repro", "A reproduction gets only its own repo's configured container command")
+def repo_specific_container_command(s: Sim, ok: Checks):
+    from pathlib import Path
+    from unittest.mock import patch
+    from ap import core, repro
+
+    fields = dict(id=1, title="Rounding", problem="Unexpected total", dossier="", context="", branch="rounding")
+    with patch.dict(core.CFG["repos"]["web"], container_tests="make-test"):
+        for internal in (True, False):
+            with patch.dict(core.CFG, edition="internal" if internal else "release"):
+                for repo in ("web", "api"):
+                    wt = Path(core.CFG["repos"][repo]["path"])
+                    prompt = repro._prompt(repo, wt, **fields)
+                    command = f"{repro.DTEST} {repo} {wt} <test file>"
+                    ok((command in prompt) == (repo == "web"), f"only the configured repo receives its runner ({repo}, internal={internal})")
+
+
+@scenario("repro", "Only recent reproduction cases waiting for a now-available scoped runner resume, once")
+def recover_repro_runner(s: Sim, ok: Checks):
+    from ap import repro
+    from unittest.mock import patch
+    repo = next(iter(repro.CFG["repos"]))
+    root = "/tmp/sim-test-tree"
+    test = "tests/test_receipt.py"
+    record = {"repo": repo, "wt": root, "test_files": [test], "verdict": "cannot_reproduce",
+              "command": f"{repro.DTEST} {repo} {root} {test}", "question": "The test runner does not support this repo."}
+    reason = "could not reproduce it: runner unavailable"
+    def case(title, secs=0, why=reason, **changes):
+        return db.create_item("TASK", "blocked", title, title, data={"ts": str(repro.now()-secs),
+                              "blocked_reason": why, "repro": {**record, **changes}})
+    eligible = case("Missing runner")
+    obsolete = db.add_artifact(eligible, "approval", "", '{"revise_status":"blocked","payload":{"which":"escalation"}}')
+    other_ask = db.add_artifact(eligible, "approval", "", '{"revise_status":"plan","payload":{"which":"proposal"}}')
+    unrelated = case("Waiting on a reporter", question="Which version did you use?")
+    stale = case("An old runner block", 8*86400)
+    other_stage = case("A later CI failure", why="CI failed")
+    with patch("ap.dtest.recipe", return_value=None):
+        ok(repro.recover_runner_blocks() == 0, "no retry while unsupported")
+    with patch("ap.dtest.recipe", return_value=("scoped", lambda: None)):
+        ok(repro.recover_runner_blocks() == 1 and db.item(eligible)["status"] == "plan", "the eligible case resumed")
+        ok(db.q1("SELECT outcome FROM artifacts WHERE id=?", obsolete)["outcome"] == "superseded"
+           and db.q1("SELECT outcome FROM artifacts WHERE id=?", other_ask)["outcome"] is None, "only the obsolete escalation is withdrawn")
+        db.update_item(eligible, status="blocked", data={"blocked_reason": reason})
+        ok(repro.recover_runner_blocks() == 0, "no repeated paid retry for the same capability")
+        ok(all(db.item(i)["status"] == "blocked" for i in [unrelated, stale, other_stage]), "other cases stay untouched")

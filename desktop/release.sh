@@ -36,8 +36,9 @@ APP=$OUT/Clea-darwin-arm64/Clea.app
 RES=$APP/Contents/Resources
 
 say "the engine"
-mkdir -p $RES/engine/ui $RES/engine/guard
+mkdir -p $RES/engine/ui $RES/engine/guard $RES/engine/bin
 rsync -a --exclude __pycache__ $ROOT/ap $ROOT/prompts $RES/engine/
+cp $ROOT/bin/ap-dtest $RES/engine/bin/
 rsync -a $ROOT/ui/dist $RES/engine/ui/
 cp $ROOT/guard/ap_guard.py $RES/engine/guard/
 cp $ROOT/LICENSE $ROOT/NOTICE $RES/ 2>/dev/null || true

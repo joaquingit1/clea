@@ -125,6 +125,8 @@ def _candidates() -> list[dict]:
 
 def sweep() -> int:
     """Called from hot.tick. Starts at most one escalation at a time, in its own thread."""
+    from . import repro
+    repro.recover_runner_blocks()
     settle_stored()
     S = db.kv_get("escalate_running") or {}
     if S.get("at") and now() - S["at"] < 1800:
