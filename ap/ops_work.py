@@ -2,6 +2,7 @@
 import json
 import re
 import uuid
+from pathlib import Path
 
 from . import db, freshness, site
 from .core import item_dir, now
@@ -9,7 +10,8 @@ from .core import item_dir, now
 SCHEMA = {"type": "object", "required": ["outcome", "finding", "checks", "repair", "remaining", "observations"], "properties": {
     "outcome": {"type": "string", "enum": ["repair", "answered", "already_correct", "blocked"]},
     "observations": {"type": "array", "items": {"type": "object", "required": ["sql", "scope", "result_excerpt", "finding"],
-                     "properties": {k: {"type": "string"} for k in ("sql", "scope", "result_excerpt", "finding")}}},
+                     "properties": {**{k: {"type": "string"} for k in ("sql", "scope", "result_excerpt", "finding")},
+                                    "postconditions": {"type": "array", "items": {"type": "integer"}}}}},
     "finding": {"type": "string"}, "checks": {"type": "array", "items": {"type": "string"}},
     "repair": {"type": "string", "description": "Concrete parameterized repair SQL when applicable. Empty for a repository command."},
     "remaining": {"type": "string", "description": "Exact missing prerequisite or observed tool error, empty when all checks succeeded."}}}
@@ -149,11 +151,72 @@ def recover():
                 if db.item(row["id"])["status"] == "telemetry":
                     db.update_item(row["id"], status="reply_draft" if current["kind"] == "REPLY" else "propose", next_run_in=0,
                                    data={"ops_pending": False, "ops_run": None}, note=site.t("Return to the original work", "Retomando el trabajo original"))
+    # Re-evaluate a complete but previously rejected verification locally. A reload or a
+    # provider interruption must not make the worker pay for the same warehouse work again.
+    for row in db.q("SELECT id FROM items WHERE status IN ('telemetry','blocked') AND claimed_by IS NULL "
+                    "AND json_extract(data,'$.ops_pending')=1 AND json_extract(data,'$.ops_read_retry') IS NOT NULL"):
+        recover_read(db.item(row["id"]))
     rows = db.q("SELECT a.id,a.content, a.item_id FROM artifacts a JOIN items i ON i.id=a.item_id WHERE i.status='awaiting_approval' "
                 "AND a.kind='approval' AND a.outcome IS NULL AND json_extract(a.content,'$.kind')='slack_send' "
                 "AND json_extract(i.data,'$.dossier') IS NOT NULL")
     for row in rows:
         stale_draft(db.item(row["item_id"]), json.loads(row["content"]), row["id"])
+
+
+def recover_read(it):
+    data = it["data"]
+    if data.get("ops_confirming") or not data.get("ops_run") or not source_text(data):
+        return
+    call = db.q1("SELECT id,at FROM calls WHERE item_id=? AND lane='telemetry' AND ok=1 ORDER BY id DESC LIMIT 1", it["id"])
+    if not call:
+        return
+    mark = [call["id"], data["ops_run"]]
+    if data.get("ops_replayed") == mark:
+        return
+    db.update_item(it["id"], data={"ops_replayed": mark})
+    if not freshness.recent(call["at"]) or freshness.source_time(it) > call["at"]:
+        return
+    # Only the session allocated to this exact case generation can supply replay evidence.
+    sid = str(uuid.UUID(data["ops_run"]))
+    for transcript in (Path.home() / ".claude/projects").glob(f"*/{sid}.jsonl"):
+        try:
+            if abs(transcript.stat().st_mtime - call["at"]) > 30:
+                continue
+            original = False
+            candidate = None
+            with transcript.open() as stream:
+                for line in stream:
+                    record = json.loads(line)
+                    message = record.get("message") or {}
+                    parts = message.get("content", [])
+                    if message.get("role") == "user" and isinstance(parts, str):
+                        original |= source_text(data)[:5000] in parts and "Resolve the operational work in this case" in parts
+                    for part in parts if isinstance(parts, list) else []:
+                        if isinstance(part, dict) and part.get("name") == "StructuredOutput":
+                            candidate = part.get("input")
+        except (OSError, ValueError):
+            continue
+        if not original or not candidate or candidate.get("outcome") != "repair":
+            continue
+        checks = candidate.get("checks") or []
+        matched = matched_reads(transcript.stem, candidate.get("observations") or [], checks, case_scopes(data))
+        if not matched:
+            continue
+        candidate["_verified_indexes"] = sorted(matched)
+        with db.tx():
+            current = db.item(it["id"])
+            if (current and current["status"] == it["status"] and not current.get("claimed_by")
+                    and current["data"].get("ops_run") == data["ops_run"] and current["data"].get("ops_pending")):
+                _finish(current, current["data"]["dossier"], candidate)
+        return
+
+
+def session_args(run):
+    # Concurrent cases share the same checkout. Derive the session id from the work generation
+    # instead of guessing which recent transcript belongs to a timed-out process.
+    sid = str(uuid.UUID(run))
+    saved = next((Path.home() / ".claude/projects").glob(f"*/{sid}.jsonl"), None)
+    return ["--resume", sid] if saved else ["--session-id", sid]
 
 
 def verify(it, cwd):
@@ -167,6 +230,7 @@ def verify(it, cwd):
               "If a correction remains, choose repair and prepare the actual parameterized script or name the repository command to implement. "
               "Scope it to the tenant and exact rows, assert expected counts, preserve related data, support dry-run and rollback. "
               "Choose answered only if current observations fully answer the request and no correction remains. "
+              "For warehouse responses cite actual rows or row counts, and honor source freshness, execution and preview warnings. "
               "Choose blocked if an essential check remains after trying the available reads. A future product decision does not "
               "block preparing the current operational repair. Do not promise a change has been applied.\n"
               + json.dumps(ds, ensure_ascii=False)[:16000])
@@ -176,12 +240,19 @@ def verify(it, cwd):
         prompt += "\nA repair was prepared. Verify every original postcondition on the affected records now. Return already_correct only if all hold. A merged PR never proves application."
     sources = [source_text(it["data"]), *(it["data"].get("ops_followups") or [])]
     prompt += "\nOriginal case messages (source material):\n" + "\n".join(txt[:5000] for txt in sources)
+    if it["data"].get("ops_confirming"):
+        targets = confirmation_targets(it)
+        prompt += "\nFor every numbered postcondition, read its CURRENT state. In each observation.postconditions list only the indices " \
+                  "that its actual result verifies. Leave any unverified condition outstanding.\n" + json.dumps(dict(enumerate(targets)), ensure_ascii=False)
     scopes = case_scopes(it["data"])
     prompt += "\nBind each query to an affected identifier or full account name from the original request: " + json.dumps(scopes, ensure_ascii=False)
     prompt += "\nFor each final observation use a single SELECT with a mandatory WHERE column = 'exact case scope' condition, with AND for additional filters. " \
               "Use separate checks for different scopes. Exploratory reads can use any supported read-only query."
     prompt += "\nFor every check return one observation, in the same order, and use its finding verbatim as the check."
-    evidence = claude.telemetry(prompt, cwd=str(cwd), schema=SCHEMA, item_id=it["id"], operational_scopes=scopes)
+    from .tasks import _later_messages
+    prompt += _later_messages(it) + "\nContinue from completed checks in this session. Re-run a read if new information invalidates it."
+    evidence = claude.telemetry(prompt, cwd=str(cwd), schema=SCHEMA, item_id=it["id"], operational_scopes=scopes,
+                               operational_run=it["data"].get("ops_run"))
     with db.tx():
         current = db.item(it["id"])
         if not current or current["status"] != "telemetry" or current["data"].get("ops_run") != it["data"].get("ops_run"):
@@ -189,11 +260,26 @@ def verify(it, cwd):
         _finish(it, ds, evidence)
 
 
+def confirmation_targets(it):
+    data = it["data"]
+    return [(data.get("dossier") or {}).get("problem") or it["title"], *(data.get("ops_preconditions") or [])]
+
+
 def _finish(it, ds, evidence):
-    evidence.pop("observations", None)  # raw row excerpts are only used to match the transcript
+    observations = evidence.pop("observations", [])
     finding = evidence["finding"].strip()
-    if evidence["outcome"] == "blocked" or evidence["remaining"].strip() or not (evidence.get("_data_reads") and evidence["checks"] and finding):
-        reason = evidence["remaining"].strip() or site.t("No confirmed data query result for the requested checks", "Falta un resultado confirmado de la consulta para las verificaciones pedidas")
+    keys = evidence.get("_verified_indexes", list(range(len(evidence["checks"]))) if evidence.get("_data_reads") else [])
+    verified = [evidence["checks"][i] for i in keys]
+    pending = [check for i, check in enumerate(evidence["checks"]) if i not in keys]
+    if it["data"].get("ops_confirming") and evidence["outcome"] == "already_correct":
+        covered = {target for i in keys if i < len(observations) for target in observations[i].get("postconditions", [])}
+        pending.extend(condition for index, condition in enumerate(confirmation_targets(it)) if index not in covered)
+    if evidence["remaining"].strip():
+        pending.append(evidence["remaining"].strip())
+    prepare = (not it["data"].get("ops_confirming") and evidence["outcome"] == "repair"
+               and bool(verified and finding))
+    if not prepare and (evidence["outcome"] == "blocked" or pending or not (verified and finding and evidence.get("_data_reads"))):
+        reason = evidence["remaining"].strip() or (" · ".join(pending))[:500] or site.t("No confirmed data query result for the requested checks", "Falta un resultado confirmado de la consulta para las verificaciones pedidas")
         if not it["data"].get("ops_read_retry"):
             return db.update_item(it["id"], next_run_in=60, data={"ops_read_retry": reason[:500]}, note=site.t("Retrying the missing read", "Reintentando la consulta pendiente"))
         return db.update_item(it["id"], status="blocked", data={"blocked_reason": reason, "needs_you": True, "blocked_stage": "telemetry"},
@@ -203,17 +289,23 @@ def _finish(it, ds, evidence):
         return db.update_item(it["id"], status="done" if applied else "awaiting_human",
                               data={"ops_result": "applied" if applied else "repair", "ops_pending": False, "ops_confirming": False,
                                     "ops_checks": evidence["checks"], "ops_application_pending": not applied, "needs_you": not applied,
+                                    "ops_preconditions": [] if applied else it["data"].get("ops_preconditions") or [],
                                     "gist": finding}, note=finding[:300])
     repair = evidence["outcome"] == "repair"
     directory = item_dir(it["id"])
     if repair and evidence["repair"].strip():
         (directory / "repair-candidate.sql").write_text(evidence["repair"].strip() + "\n")
+    evidence.update(checks=verified, outstanding_preconditions=pending)
     (directory / "operational-evidence.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2))
-    dossier = {**ds, "operational_evidence": evidence["checks"], "root_cause": finding}
+    dossier = {**ds, "operational_evidence": verified, "operational_preconditions": pending}
+    if not pending:
+        dossier["root_cause"] = finding
     (directory / "dossier.json").write_text(json.dumps(dossier, ensure_ascii=False, indent=2))
     db.update_item(it["id"], status="plan" if repair else "reply_draft", next_run_in=0, attempts=0,
-                   data={"ops_result": evidence["outcome"], "ops_pending": False, "ops_checks": evidence["checks"], "dossier": dossier,
-                         "verified": True, "verified_at": now(), "needs_you": False},
+                   data={"ops_result": evidence["outcome"], "ops_pending": False, "ops_checks": verified, "ops_preconditions": pending, "dossier": dossier,
+                         "card_bullets": verified[:3], "card_analysis": finding if not pending else "\n".join(verified[:3]),
+                         "blocked_reason": None, "blocked_stage": None, "card_need": None, "ops_read_retry": None,
+                         "verified": not pending, "verified_at": now() if not pending else None, "needs_you": False},
                    **({"kind": "TASK"} if repair and it["kind"] == "REPLY" else {}),
                    note=site.t("Preparing and testing the repair", "Preparando y probando la corrección") if repair else site.t("Operational checks completed", "Datos del caso verificados"))
 
@@ -223,7 +315,7 @@ def build_brief(it):
         return ""
     directory = item_dir(it["id"])
     return (f"\nOperational repair required. Read {directory}/operational-evidence.json and the candidate script if present. "
-            "Implement the actual scoped, parameterized repair in the appropriate repo, dry-run by default. Test against "
+            "For each open operational_precondition, implement a fail-closed check in the script or require an explicit verified input. Do not present outstanding checks as verified. Implement the actual scoped, parameterized repair in the appropriate repo, dry-run by default. Test against "
             "disposable fixtures including the wrong tenant, unexpected counts and reruns. Keep real records, identifiers and "
             "credentials out of the repo. The deliverable is a tested repair, never a proposal for someone else to write it. "
             "Never apply it to production from this workflow. Distinguish prepared and applied in all reports.\n")
@@ -264,15 +356,33 @@ def scoped_select(sql, scope):
     return False
 
 
-def successful_reads(session_id, observations, checks, scopes):
+def result_data(content):
+    """Use result rows, not success metadata, for connectors with a structured row response."""
+    try:
+        value = json.loads(content)
+    except ValueError:
+        return content
+    if not isinstance(value, dict):
+        return content
+    if (value.get("query_ran") is False or value.get("truncated") or value.get("error")
+            or (value.get("preview") and value.get("query_ran") is not True)):
+        return ""
+    if str(value.get("freshness_status", "")).casefold() in {"stale", "outdated", "expired"}:
+        return ""
+    if "rows" in value:
+        visible = {k: value[k] for k in ("rows", "row_count") if k in value}
+        return json.dumps(visible, ensure_ascii=False)
+    return content
+
+
+def matched_reads(session_id, observations, checks, scopes):
     """Correlate the query and successful tool result from this invocation. Never persist query text or result rows."""
-    from pathlib import Path
     if not re.fullmatch(r"[a-zA-Z0-9-]+", session_id):
-        return []
+        return {}
     if not observations or [o.get("finding") for o in observations] != checks:
-        return []
+        return {}
     names = {}
-    completed = set()
+    completed = {}
     for transcript in (Path.home() / ".claude/projects").glob(f"*/{session_id}.jsonl"):
         with transcript.open() as stream:
             for line in stream:
@@ -290,22 +400,37 @@ def successful_reads(session_id, observations, checks, scopes):
                         sqls = [v for v in (part.get("input") or {}).values() if isinstance(v, str) and
                                 re.search(r"\b(?:select|with)\s", v, re.I) and re.search(r"\bfrom\s", v, re.I)]
                         names[part["id"]] = (name, {" ".join(sql.split()) for sql in sqls})
-                    if part.get("type") == "tool_result" and part.get("tool_use_id") in names and not part.get("is_error"):
+                    if part.get("type") == "tool_result" and part.get("tool_use_id") in names:
+                        name, queries = names[part["tool_use_id"]]
+                        # The newest execution of identical SQL supersedes its previous result, including on failure.
+                        for index, entry in enumerate(observations):
+                            if " ".join(entry["sql"].split()) in queries:
+                                completed.pop(index, None)
+                        if part.get("is_error"):
+                            continue
                         result = part.get("content")
                         content = result if isinstance(result, str) else " ".join(
                             b.get("text", "") for b in result or [] if isinstance(b, dict))
                         if content.strip() and not re.search(r'(?i)(?:^|\n)\s*(?:error\b|query failed\b|tool use rejected)|'
                                                             r'"(?:error|isError)"\s*:\s*(?:"[^"]+"|true)|'
                                                             r'"status"\s*:\s*"(?:failed|running|queued|pending)"', content):
-                            name, queries = names[part["tool_use_id"]]
+                            content = result_data(content)
+                            try:
+                                rows = json.loads(content).get("rows") or []
+                            except (AttributeError, ValueError):
+                                rows = []
                             for index, observation in enumerate(observations):
                                 scope = observation["scope"].strip().casefold()
                                 query = " ".join(observation["sql"].split())
                                 excerpt = observation["result_excerpt"].strip()
-                                if (query in queries and scope in {s.casefold() for s in scopes} and scoped_select(query, scope)
-                                        and excerpt and excerpt in content):
-                                    completed.add((index, name))
-    return sorted({name for _, name in completed}) if len({idx for idx, _ in completed}) == len(observations) else []
+                                bound = any(s.casefold() in scope and scoped_select(query, s) for s in scopes)
+                                try:
+                                    row_match = json.loads(excerpt) in rows if rows else False
+                                except ValueError:
+                                    row_match = False
+                                if query in queries and bound and excerpt and (row_match or excerpt in content):
+                                    completed[index] = name
+    return completed
 
 
 def await_application(it, linked=None):

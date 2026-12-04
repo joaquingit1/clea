@@ -1500,10 +1500,12 @@ def operational_proposal_owns_work(s: Sim, ok: Checks):
        "both stale drafts retired")
     with patch("ap.claude.telemetry", return_value={"outcome": "repair", "finding": "One stale mapping", "checks": ["tenant-scoped duplicate count = 0"],
                "repair": "UPDATE subscriptions SET plan_id = :new WHERE tenant_id = :tenant AND plan_id = :old;",
-               "remaining": "", "_data_reads": ["warehouse__execute_sql"]}):
+               "remaining": "Check the expected row count at execution time", "_verified_indexes": [0]}):
         tasks.telemetry(db.item(owner))
     ok(db.item(owner)["status"] == "plan" and (tasks.item_dir(owner) / "repair-candidate.sql").is_file(),
        "a verified repair has a real candidate on disk and enters the implementation and test pipeline")
+    ok(db.item(owner)["data"]["ops_preconditions"] and not db.item(owner)["data"]["verified"],
+       "unresolved execution checks stay visible and allow a draft repair to be built")
     from ap import closing, ops_work
     link = {"repo": "web", "pr": 27, "pr_url": "https://example.test/web/pull/27"}
     db.update_item(owner, status="announce", data={"parts": [link]})
@@ -1523,6 +1525,7 @@ def operational_proposal_owns_work(s: Sim, ok: Checks):
     ops_work.check_application(db.item(owner), [link])
     checks = ["the corrected record has the expected plan"]
     with patch("ap.claude.telemetry", return_value={"outcome": "already_correct", "finding": checks[0], "checks": checks,
+                                                    "observations": [{"postconditions": [0, 1]}],
                                                     "remaining": "", "_data_reads": ["warehouse__execute_sql"]}):
         tasks.telemetry(db.item(owner))
     ok(db.item(owner)["status"] == "done" and db.item(owner)["data"]["ops_result"] == "applied",
