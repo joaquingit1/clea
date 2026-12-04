@@ -3,6 +3,21 @@
 Notable changes to Clea. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-04
+
+### Added
+
+- Create and edit workspace rules in Settings. Clea can turn feedback from a case into a reusable rule.
+- Limit reviews from selected authors to pull requests whose description contains a keyword you choose.
+- Enable optional conversational Slack drafts when someone is waiting for your reply. You review the draft before it goes out.
+- Choose Kimi through Moonshot or OpenCode Go as a model provider.
+
+### Changed
+
+- Clea filters stale work and low-signal Slack messages before spending on analysis. Interrupted reviews can reuse completed checks.
+- When an operational request needs a data correction, Clea checks the affected records through configured read-only connectors and prepares a repair script for testing. The case stays open until a later check confirms the requested change.
+- A blocked reproduction can resume when the repository's configured test runner becomes available.
+
 ## [0.2.2] - 2026-11-12
 
 ### Added
@@ -64,6 +79,7 @@ The first public release.
 - **English and Spanish.** The app and everything Clea writes to you follow the install's language.
 - **A desktop app** that starts and stops the engine by itself.
 
+[0.3.0]: https://github.com/joaquingit1/clea/releases/tag/v0.3.0
 [0.2.2]: https://github.com/joaquingit1/clea/releases/tag/v0.2.2
 [0.2.1]: https://github.com/joaquingit1/clea/releases/tag/v0.2.1
 [0.2.0]: https://github.com/joaquingit1/clea/releases/tag/v0.2.0
