@@ -72,6 +72,8 @@ NO_AUTO_MEMORY = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 def effort_args(model_id: str) -> list[str]:
     """The effort each model ran with under his settings (Opus/Fable high, the rest xhigh), now explicit."""
     e = (CFG["claude"].get("effort") or {}).get(model_id)
+    if getattr(_pool_override, "caller", None) == "review-correctness-slice" and e in ("high", "xhigh", "max"):
+        e = "medium"
     return ["--effort", e] if e else []
 
 

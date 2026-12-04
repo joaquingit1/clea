@@ -88,7 +88,7 @@ def _bounded_correctness(wt, patch, context, item_id, cache_key):
                       f"behavior and the final verifier can read the full checkout. Cite concrete behavior visible "
                       f"in the supplied patch. Return your structured findings.\nPR context: {context[:2000]}"
                       f"\n<unified_diff>\n{group.decode(errors='replace')}\n</unified_diff>")
-            out = muse.call("ap-review", prompt, cwd=str(wt), schema=SCHEMA, lane="review-correctness-slice",
+            out = muse.call("ap-review-slice", prompt, cwd=str(wt), schema=SCHEMA, lane="review-correctness-slice",
                             item_id=item_id, timeout=300, retries=0)
             part = [{**f, "pass": "correctness"} for f in out["findings"]]
             db.kv_set(key, part)

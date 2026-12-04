@@ -306,7 +306,7 @@ def _via_claude(agent, prompt, schema, cwd, lane, item_id, timeout, model, tools
     # (10 dossiers from #909 on wrote 'reading slack-context.md was denied'; critique always passed the dir)
     add = (str(VAR),) if str(VAR) in prompt else ()
     with _claude_sem, pool, claude.caller_ctx(lane if lane != agent else None):
-        kw = dict(cwd=str(VAR) if not tools and lane in ("context","prioritize","triage","triage2") else cwd, schema=schema, tools=tools, item_id=item_id, add_dirs=add,
+        kw = dict(cwd=str(VAR) if not tools and lane in ("context", "prioritize", "triage", "triage2", "review-correctness-slice") else cwd, schema=schema, tools=tools, item_id=item_id, add_dirs=add,
                   timeout=min(timeout or 900, 1500 if lane.startswith("review") else 900), urgent=True)
         try:
             out = claude.lean(role, prompt, model=model, **kw)

@@ -328,3 +328,13 @@ def test_missing_pr_cannot_hold_independent_work_on_resume(monkeypatch, tmp_path
     hot.resume()
     assert not flag.exists() and db.item(iid)["next_run_at"] > core.now()
     assert db.item(other)["status"] == "reply_draft"
+
+
+def test_secondary_pass_uses_bounded_effort_and_reviewer_rules(monkeypatch):
+    from ap import skills
+    monkeypatch.setitem(core.CFG["claude"], "effort", {"fixture-model": "xhigh"})
+    with claude.caller_ctx("review-correctness-slice"):
+        assert claude.effort_args("fixture-model") == ["--effort", "medium"]
+    assert claude.effort_args("fixture-model") == ["--effort", "xhigh"]
+    assert skills.route_of("agent-ap-review-slice", None) == "review"
+    assert "triggering condition" in claude.prompt_path("agent-ap-review-slice").read_text()

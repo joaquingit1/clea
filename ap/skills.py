@@ -49,7 +49,7 @@ def route_of(role: str, cwd: str | None) -> str | None:
     if role in CODE_ROLES:
         repo = repo_of(cwd)
         return f"code@{repo}" if repo and f"code@{repo}" in ROUTES else "code"
-    if role in ("agent-ap-review", "review_verify", "self_verify", "verify_done", "critique", "comments_verify", "agent-ap-comments"):
+    if role in ("agent-ap-review", "agent-ap-review-slice", "review_verify", "self_verify", "verify_done", "critique", "comments_verify", "agent-ap-comments"):
         return "review"
     return None
 
